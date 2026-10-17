@@ -454,6 +454,9 @@ static bool s_magwellTuneMode = false;
 
 void VR_SetMagwellTuneMode(bool on) { s_magwellTuneMode = on; }
 bool VR_GetMagwellTuneMode(void)    { return s_magwellTuneMode && VR_PhysicalWeaponsActive(); }
+static bool s_wristTuneOn = false;   // wrist HUD tuning (the tuner itself is in render.cpp)
+void VR_ToggleWristTuning(void) { s_wristTuneOn = !s_wristTuneOn; }
+bool VR_WristTuningOn(void)     { return s_wristTuneOn; }
 
 void VR_SetAttachOverride(short weapon_type, int which, const vr_attach_point& pt)
 {

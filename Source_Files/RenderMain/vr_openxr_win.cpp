@@ -66,6 +66,17 @@ extern "C" bool VR_GetTurnStickClick(void)     { return false; }
 extern "C" bool VR_ActionHeld(int)             { return false; }
 extern "C" bool VR_ActionHeldOnHand(int, int)  { return false; }
 extern "C" void VR_SetMapActive(bool, bool)    {}
+extern "C" bool VR_WristHudActive(void)        { return false; }
+extern "C" void VR_ClearWristRegions(void)     {}
+extern "C" void VR_SetWristRegion(int, float, float, float, float, float, float) {}
+extern "C" void VR_PresentWristHud(const float*) {}
+extern "C" void VR_GetWristTune(int, vr_wrist_tune_t* t)        { if (t) *t = vr_wrist_tune_t{}; }
+extern "C" void VR_GetWristTuneDefault(int, vr_wrist_tune_t* t) { if (t) *t = vr_wrist_tune_t{}; }
+extern "C" void VR_SetWristTune(int, const vr_wrist_tune_t*)    {}
+extern "C" void VR_SetWristTuneMode(bool, int)                  {}
+extern "C" void VR_SetWristTuneLegacy(int, float, float, float, float, float, float) {}
+extern "C" bool VR_UpdateWristTuneGrab(int* s, bool* g) { if (s) *s = -1; if (g) *g = false; return false; }
+extern "C" bool VR_GetWristTuneMode(void)                       { return false; }
 extern "C" unsigned VR_MapLayerFramebuffer(void) { return 0; }
 extern "C" int  VR_MapLayerWidth(void)         { return 0; }
 extern "C" int  VR_MapLayerHeight(void)        { return 0; }

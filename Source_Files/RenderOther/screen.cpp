@@ -1836,6 +1836,7 @@ void render_screen(short ticks_elapsed)
 	// VR: draw the 2D HUD and (optionally) the overhead map into their respective head-locked FBOs
 	// BEFORE render_view. render_view runs the per-eye loop + frame submit, and composites these
 	// layers via VR_PresentHudEye / VR_PresentMapEye. The world always renders underneath both.
+	VR_ClearWristRegions();   // the HUD reports its wrist panels afresh each draw (none in a terminal)
 	if (VR_IsActive() && !world_view->terminal_mode_active)
 	{
 		// HUD layer -- always refresh every frame (world is always visible in VR).

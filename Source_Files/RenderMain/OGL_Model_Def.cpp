@@ -133,10 +133,15 @@ inline uint8 MdlHashFunc(short Sequence)
 }
 
 
+// Bumped whenever an OGL_ModelData may have moved or died (lists cleared or grown, models unloaded), so
+// anything holding an OGL_ModelData* across frames can tell it's stale.
+int g_ogl_model_generation = 0;
+
 // Deletes a collection's model-data sequences
 static void MdlDelete(short Collection)
 {
 	int c = Collection;
+	++g_ogl_model_generation;
 	MdlList[c].clear();
 	MdlHash[c].clear();
 }
@@ -847,6 +852,7 @@ void OGL_LoadModels(short Collection)
 
 void OGL_UnloadModels(short Collection)
 {
+	++g_ogl_model_generation;
 	vector<ModelDataEntry>& ML = MdlList[Collection];
 	for (vector<ModelDataEntry>::iterator MdlIter = ML.begin(); MdlIter < ML.end(); MdlIter++)
 	{
@@ -1051,6 +1057,7 @@ void parse_mml_opengl_model(const InfoTree& root)
 		
 		// Append as overlay (multiple <model> elements for same coll/seq)
 		MdlIter->Models.push_back(def);
+		++g_ogl_model_generation;
 		found = true;
 		break;
 	}
@@ -1059,6 +1066,7 @@ void parse_mml_opengl_model(const InfoTree& root)
 	if (!found)
 	{
 		ML.push_back(entry);
+		++g_ogl_model_generation;
 	}
 }
 

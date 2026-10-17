@@ -1384,7 +1384,8 @@ uint32 parse_keymap(void)
 			// (VR_ACT_CONSOLE, shell.cpp) still toggles it closed.
 			// Magwell tuning mode takes the sticks (and their clicks) for itself the same way: the player
 			// stands still while the held gun's magwells are moved and resized (render.cpp).
-			const bool kbActive = VR_InGameKeyboardActive() || VR_GetMagwellTuneMode();
+			const bool kbActive = VR_InGameKeyboardActive() || VR_GetMagwellTuneMode() ||
+			                      (VR_WristTuningOn() && VR_WristHudActive());
 			if (!kbActive && game_is_networked)
 			{
 				float analogStrafe = 0;

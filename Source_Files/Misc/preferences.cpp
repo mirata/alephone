@@ -1915,10 +1915,16 @@ static void vr_experimental_dialog(void *arg)
 	table->dual_add(weapon_select_w->label("Weapon Select"), d);
 	table->dual_add(weapon_select_w, d);
 
+	w_toggle *wrist_hud_w = new w_toggle(vr->wristHud != 0);
+	table->dual_add(wrist_hud_w->label("Wrist HUD"), d);
+	table->dual_add(wrist_hud_w, d);
+
 	placer->add(table, true);
 	placer->add(new w_spacer(), true);
 	placer->dual_add(new w_static_text("Weapon Select needs VR Weapon Handling. Hold X or A (whichever is"), d);
 	placer->dual_add(new w_static_text("not Use) and flick the turn stick up/down; grip a free hand to draw."), d);
+	placer->dual_add(new w_static_text("Wrist HUD: health, oxygen and radar on your weapon hand's wrist; the"), d);
+	placer->dual_add(new w_static_text("weapon panel and the map on the other. Turn a wrist to you to read it."), d);
 	placer->add(new w_spacer(), true);
 
 	horizontal_placer *button_placer = new horizontal_placer;
@@ -1932,6 +1938,7 @@ static void vr_experimental_dialog(void *arg)
 	if (d.run() == 0) {
 		vr->experimentalWeapons = phys_weapons_w->get_selection() ? 1 : 0;
 		vr->weaponSelectMode    = weapon_select_w->get_selection() ? 1 : 0;
+		vr->wristHud            = wrist_hud_w->get_selection() ? 1 : 0;
 		write_preferences();
 	}
 }
@@ -4929,6 +4936,21 @@ InfoTree vr_preferences_tree()
 	root.put_attr("laser_sight", vr->showLaserSight);
 	root.put_attr("physical_weapons", vr->experimentalWeapons);
 	root.put_attr("weapon_select_mode", vr->weaponSelectMode);
+	root.put_attr("wrist_hud", vr->wristHud);
+	// Wrist HUD placement tuned in-headset (only where it differs from the built-in default).
+	for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i)
+	{
+		vr_wrist_tune_t t, d;
+		VR_GetWristTune(i, &t);
+		VR_GetWristTuneDefault(i, &d);
+		if (!memcmp(&t, &d, sizeof t)) continue;
+		InfoTree w;
+		w.put_attr("panel", i);
+		w.put_attr("x", t.x);   w.put_attr("y", t.y);   w.put_attr("z", t.z);
+		w.put_attr("qx", t.qx); w.put_attr("qy", t.qy); w.put_attr("qz", t.qz); w.put_attr("qw", t.qw);
+		w.put_attr("width", t.width);
+		root.add_child("wrist_panel", w);
+	}
 	// VR weapon handling: holster / pouch positions the player set up in-headset (on top of the defaults).
 	for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot)
 	{
@@ -6096,6 +6118,35 @@ void parse_vr_preferences(InfoTree root, std::string version)
 	root.read_attr("laser_sight", vr->showLaserSight);
 	root.read_attr("physical_weapons", vr->experimentalWeapons);
 	root.read_attr("weapon_select_mode", vr->weaponSelectMode);
+	root.read_attr("wrist_hud", vr->wristHud);
+	for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i)
+	{
+		vr_wrist_tune_t d;
+		VR_GetWristTuneDefault(i, &d);
+		VR_SetWristTune(i, &d);
+	}
+	for (const InfoTree& w : root.children_named("wrist_panel"))
+	{
+		int i = -1;
+		if (!w.read_attr("panel", i) || i < 0 || i >= VR_WRIST_TUNE_COUNT) continue;
+		vr_wrist_tune_t t;
+		VR_GetWristTune(i, &t);
+		if (w.read_attr("qw", t.qw))
+		{
+			w.read_attr("x", t.x);   w.read_attr("y", t.y);   w.read_attr("z", t.z);
+			w.read_attr("qx", t.qx); w.read_attr("qy", t.qy); w.read_attr("qz", t.qz);
+			w.read_attr("width", t.width);
+			VR_SetWristTune(i, &t);
+		}
+		else
+		{
+			// the first version: along / out / side / tilt / roll
+			float along = 0.f, out = 0.f, side = 0.f, tilt = 0.f, roll = 0.f, width = 0.1f;
+			w.read_attr("along", along); w.read_attr("out", out); w.read_attr("side", side);
+			w.read_attr("tilt", tilt);   w.read_attr("roll", roll); w.read_attr("width", width);
+			VR_SetWristTuneLegacy(i, along, out, side, tilt, roll, width);
+		}
+	}
 	VR_ClearHolsterOverrides();
 	for (const InfoTree& h : root.children_named("holster_anchor"))
 	{

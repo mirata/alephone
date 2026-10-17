@@ -693,22 +693,35 @@ static void vr_weapon_menu_quit(void* arg)  { s_vrWeaponMenuChoice = 2; dialog_o
 static void vr_weapon_menu_reset(void* arg) { s_vrWeaponMenuChoice = 3; dialog_ok(arg); }
 static void vr_weapon_menu_tune(void* arg)  { s_vrWeaponMenuChoice = 4; dialog_ok(arg); }
 static void vr_weapon_menu_tune_reset(void* arg) { s_vrWeaponMenuChoice = 5; dialog_ok(arg); }
+static void vr_weapon_menu_wrist(void* arg)       { s_vrWeaponMenuChoice = 6; dialog_ok(arg); }
+static void vr_weapon_menu_wrist_reset(void* arg) { s_vrWeaponMenuChoice = 7; dialog_ok(arg); }
 static int vr_weapon_mode_menu(bool setupOn)
 {
 	s_vrWeaponMenuChoice = 0;
+	const bool weapons = VR_PhysicalWeaponsActive(), wrist = VR_WristHudActive();
 	dialog d;
 	vertical_placer *placer = new vertical_placer;
-	placer->dual_add(new w_static_text("VR WEAPON HANDLING"), d);
+	placer->dual_add(new w_static_text(weapons ? "VR WEAPON HANDLING" : "VR"), d);
 	placer->add(new w_spacer(), true);
-	w_button *setup = new w_button(setupOn ? "EXIT HOLSTER SETUP" : "HOLSTER & POUCH SETUP", vr_weapon_menu_setup, &d);
-	placer->dual_add(setup, d);
-	placer->dual_add(new w_button("RESET HOLSTERS TO DEFAULT", vr_weapon_menu_reset, &d), d);
-	placer->dual_add(new w_button(VR_GetMagwellTuneMode() ? "EXIT MAGWELL TUNING" : "MAGWELL TUNING",
-	                              vr_weapon_menu_tune, &d), d);
-	placer->dual_add(new w_button("RESET MAGWELLS TO DEFAULT", vr_weapon_menu_tune_reset, &d), d);
+	w_button *first = nullptr;
+	if (weapons) {
+		first = new w_button(setupOn ? "EXIT HOLSTER SETUP" : "HOLSTER & POUCH SETUP", vr_weapon_menu_setup, &d);
+		placer->dual_add(first, d);
+		placer->dual_add(new w_button("RESET HOLSTERS TO DEFAULT", vr_weapon_menu_reset, &d), d);
+		placer->dual_add(new w_button(VR_GetMagwellTuneMode() ? "EXIT MAGWELL TUNING" : "MAGWELL TUNING",
+		                              vr_weapon_menu_tune, &d), d);
+		placer->dual_add(new w_button("RESET MAGWELLS TO DEFAULT", vr_weapon_menu_tune_reset, &d), d);
+	}
+	if (wrist) {
+		w_button *b = new w_button(VR_WristTuningOn() ? "EXIT WRIST HUD TUNING" : "WRIST HUD TUNING",
+		                           vr_weapon_menu_wrist, &d);
+		placer->dual_add(b, d);
+		if (!first) first = b;
+		placer->dual_add(new w_button("RESET WRIST HUD TO DEFAULT", vr_weapon_menu_wrist_reset, &d), d);
+	}
 	placer->dual_add(new w_button("QUIT GAME", vr_weapon_menu_quit, &d), d);
 	placer->dual_add(new w_button("CANCEL", dialog_cancel, &d), d);
-	d.activate_widget(setup);
+	if (first) d.activate_widget(first);
 	d.set_widget_placer(placer);
 	d.run();
 	return s_vrWeaponMenuChoice;
@@ -886,7 +899,7 @@ void main_event_loop(void)
 			if (VR_TakeMenuButton() && game_state == _game_in_progress) {
 				// VR weapon handling (single-player only): a small menu first, so the holster/pouch setup
 				// has somewhere to live. Quit still goes through the normal quit path and its dialog.
-				if (VR_PhysicalWeaponsActive()) {
+				if (VR_PhysicalWeaponsActive() || VR_WristHudActive()) {
 					pause_game();
 					show_cursor();
 					const int choice = vr_weapon_mode_menu(VR_GetHolsterSetupMode());
@@ -905,8 +918,17 @@ void main_event_loop(void)
 					} else if (choice == 5) {
 						VR_ClearAttachOverrides();              // back to the scenario's MML
 						write_preferences();
+					} else if (choice == 6) {
+						VR_ToggleWristTuning();                 // saved when it is left (render.cpp)
+					} else if (choice == 7) {
+						for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i) {
+							vr_wrist_tune_t t;
+							VR_GetWristTuneDefault(i, &t);
+							VR_SetWristTune(i, &t);
+						}
+						write_preferences();
 					} else if (choice == 2) {
-						if (VR_GetMagwellTuneMode()) write_preferences();   // keep what was tuned
+						if (VR_GetMagwellTuneMode() || VR_WristTuningOn()) write_preferences();   // keep what was tuned
 						do_menu_item_command(mGame, iQuitGame, false);
 					}
 				} else {

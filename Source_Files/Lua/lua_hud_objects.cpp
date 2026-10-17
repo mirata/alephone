@@ -2631,6 +2631,30 @@ const luaL_Reg Lua_Screen_Crosshairs_Set[] = {
 char Lua_Screen_Name[] = "Screen";
 typedef L_Class<Lua_Screen_Name> Lua_Screen;
 
+// VR wrist HUD: whether it is on (the HUD then reports its panels with vr_wrist_region).
+static int Lua_Screen_Get_VR_Wrist_HUD(lua_State *L)
+{
+	lua_pushboolean(L, VR_WristHudActive());
+	return 1;
+}
+
+// Screen:vr_wrist_region(name, x, y, width, height): this frame, the HUD panel `name` ("vitals" = health,
+// oxygen, motion sensor; "weapon" = weapon and ammo) occupies that screen rectangle. The engine moves it
+// from the head-locked HUD onto a wrist.
+static int Lua_Screen_VR_Wrist_Region(lua_State *L)
+{
+	const char* name = luaL_checkstring(L, 2);
+	const float x = (float)luaL_checknumber(L, 3), y = (float)luaL_checknumber(L, 4);
+	const float w = (float)luaL_checknumber(L, 5), h = (float)luaL_checknumber(L, 6);
+	int which = -1;
+	if (!strcmp(name, "vitals")) which = VR_WRIST_VITALS;
+	else if (!strcmp(name, "weapon")) which = VR_WRIST_WEAPON;
+	if (which >= 0)
+		VR_SetWristRegion(which, x, y, w, h, (float)alephone::Screen::instance()->window_width(),
+		                  (float)alephone::Screen::instance()->window_height());
+	return 0;
+}
+
 static int Lua_Screen_Get_Width(lua_State *L)
 {
 	lua_pushnumber(L, alephone::Screen::instance()->window_width());
@@ -2787,6 +2811,8 @@ const luaL_Reg Lua_Screen_Get[] = {
 {"field_of_view", Lua_Screen_Get_FOV},
 {"crosshairs", Lua_Screen_Get_Crosshairs},
 {"masking_mode", Lua_Screen_Get_Masking_Mode},
+{"vr_wrist_hud", Lua_Screen_Get_VR_Wrist_HUD},
+{"vr_wrist_region", L_TableFunction<Lua_Screen_VR_Wrist_Region>},
 {"clear_mask", L_TableFunction<Lua_Screen_Clear_Mask>},
 {"fill_rect", L_TableFunction<Lua_Screen_Fill_Rect>},
 {"frame_rect", L_TableFunction<Lua_Screen_Frame_Rect>},

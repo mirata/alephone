@@ -2948,6 +2948,41 @@ static void vr_update_magazine_seating(view_data* view)
 				s_shakeVMs[held] = 0;
 			}
 
+			// A downward flick, whichever way the gun is pointing (Daniel, 2026-10-17: raise the rifle and snap
+			// it down). World z is up. The fastest downward speed in the last 150 ms, so the STOP at the bottom of
+			// the swing (an upward jolt) still knows it was a downward swing.
+			static float    s_downPeak[2] = { 0.f, 0.f };
+			static uint64_t s_downPeakMs[2] = { 0, 0 };
+			const float downSpeed = haveV ? -wv[2] : 0.f;
+			if (downSpeed > s_downPeak[held] || now - s_downPeakMs[held] > 250) {
+				s_downPeak[held] = downSpeed > 0.f ? downSpeed : 0.f;
+				s_downPeakMs[held] = now;
+			}
+			// ...and the same flick done with the WRIST: the muzzle snaps down while the hand itself hardly
+			// moves (Daniel, 2026-10-18: the speed test above never fired for it). Degrees the muzzle has
+			// dropped in one unbroken fast swing (> kPitchRate deg/s); kPitchDeg of it throws the magazine.
+			const float kPitchRate = 250.f, kPitchDeg = 30.f;
+			static float    s_pitchPrev[2] = { 0.f, 0.f };
+			static bool     s_pitchPrevValid[2] = { false, false };
+			static uint64_t s_pitchPrevMs[2] = { 0, 0 };
+			static float    s_pitchDrop[2] = { 0.f, 0.f };
+			if (haveGun && VR_GetAimPoseStage(held, ps, f)) {
+				const float fy = f[1] > 1.f ? 1.f : (f[1] < -1.f ? -1.f : f[1]);
+				const float pitch = asinf(fy) * 57.2957795f;    // stage y is up
+				if (s_pitchPrevValid[held] && now > s_pitchPrevMs[held]) {
+					const float drop = s_pitchPrev[held] - pitch;
+					const float rate = drop / (float(now - s_pitchPrevMs[held]) / 1000.f);
+					if (rate > kPitchRate) s_pitchDrop[held] += drop;
+					else                   s_pitchDrop[held] = 0.f;
+				}
+				s_pitchPrev[held] = pitch;
+				s_pitchPrevMs[held] = now;
+				s_pitchPrevValid[held] = true;
+			} else {
+				s_pitchPrevValid[held] = false;
+				s_pitchDrop[held] = 0.f;
+			}
+
 			if (haveGun && VR_GetMagState(wl.weapon, 0, wl.copy) == VR_MAG_LOOSE) {
 				const float outSpeed = -(wv[0]*wl.ins[0] + wv[1]*wl.ins[1] + wv[2]*wl.ins[2]);   // m/s, out of the well
 				const float* a = s_shakeA[held];
@@ -2956,7 +2991,13 @@ static void vr_update_magazine_seating(view_data* view)
 				// Out it comes on: a jolt along the magazine (kShakeAxis), any really violent jolt
 				// (kShakeAny), a hard snap in the direction it comes out, or a hard wrist roll.
 				const float kShakeAxis = 35.f, kShakeAny = 55.f;                                 // m/s^2
-				if (aAxis > kShakeAxis || aAll > kShakeAny || outSpeed > 2.4f || fabsf(rollRate) > 900.f) {
+				// A sudden drop then back up (Daniel, 2026-10-18): moving up again within 250 ms of a fast
+				// downward swing -- the reversal is what throws the magazine out.
+				const bool reversal = s_downPeak[held] > 0.9f && haveV && wv[2] > 0.25f;
+				const bool downFlick = reversal || downSpeed > 2.2f || (a[2] > 25.f && s_downPeak[held] > 1.0f) ||
+				                       s_pitchDrop[held] >= kPitchDeg;
+				if (downFlick) { s_pitchDrop[held] = 0.f; s_downPeak[held] = 0.f; }
+				if (aAxis > kShakeAxis || aAll > kShakeAny || outSpeed > 2.4f || fabsf(rollRate) > 900.f || downFlick) {
 					float p[3], v[3];
 					vr_loose_mag_pos(W, wl.seat, wl.ins, wl.drops, p);
 					for (int k = 0; k < 3; ++k) v[k] = (wv[k] - wl.ins[k] * 1.0f) * W;   // carried off by the flick
@@ -3634,6 +3675,8 @@ struct vr_model_parts {
 static const vr_model_parts& vr_get_model_parts(const OGL_ModelData* mdl)
 {
 	static std::map<const OGL_ModelData*, std::pair<size_t, vr_model_parts> > cache;
+	static int cacheGen = -1;   // keyed by pointer: drop it when models reload (addresses get reused)
+	if (cacheGen != g_ogl_model_generation) { cache.clear(); cacheGen = g_ogl_model_generation; }
 	const auto& surfs = mdl->Model.MD3Surfaces;
 	auto it = cache.find(mdl);
 	if (it != cache.end() && it->second.first == surfs.size()) return it->second.second;
@@ -4588,6 +4631,82 @@ static void vr_mw_print(short weapon, int which)
 	              p->travel * 100.f, p->radius * 100.f);
 }
 
+// ---- Wrist HUD tuning (pause menu: WRIST HUD TUNING) ---------------------------------------------------
+// Reach the OTHER hand to a panel and hold its trigger: the panel moves and turns with that hand until you
+// let go (vr_openxr.cpp VR_UpdateWristTuneGrab), so any position and any angle is one motion. The right
+// stick (up/down) resizes the panel being held or in reach. The sticks and triggers belong to the tuner
+// while it is on (vbl.cpp); the result is saved in the preferences when it is left. Open the map before
+// tuning to see it (the map button is off while tuning; its outline shows anyway).
+static bool s_wtWasOn = false;
+
+static void vr_wt_print(int sel)
+{
+	static const char* kNames[VR_WRIST_TUNE_COUNT] = { "vitals", "weapon", "map" };
+	if (sel < 0 || sel >= VR_WRIST_TUNE_COUNT) return;
+	vr_wrist_tune_t t;
+	VR_GetWristTune(sel, &t);
+	screen_printf("WRIST %s  pos %+.3f %+.3f %+.3f  width %.1fcm", kNames[sel], t.x, t.y, t.z, t.width * 100.f);
+}
+
+static void vr_update_wrist_tuner(void)
+{
+	const bool on = VR_IsActive() && VR_WristTuningOn() && VR_WristHudActive();
+	static uint64_t s_lastMs = 0;
+	static bool s_dirty = false, s_editing = false, s_wasGrabbing = false;
+	static int s_lastSel = -1;
+	const uint64_t now = machine_tick_count();
+	float dt = s_lastMs ? float(now - s_lastMs) / 1000.f : 0.f;
+	if (dt < 0.f || dt > 0.05f) dt = 0.05f;
+	s_lastMs = now;
+	if (!on) {
+		VR_SetWristTuneMode(false, -1);
+		if (s_wtWasOn) {
+			if (s_dirty) { write_preferences(); s_dirty = false; }
+			for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i) {
+				vr_wrist_tune_t t;
+				VR_GetWristTune(i, &t);
+				logWarning("WRIST TUNE %d: x=%.4f y=%.4f z=%.4f q=(%.4f %.4f %.4f %.4f) width=%.4f",
+				           i, t.x, t.y, t.z, t.qx, t.qy, t.qz, t.qw, t.width);
+			}
+			screen_printf("wrist HUD tuning saved");
+		}
+		s_wtWasOn = false;
+		return;
+	}
+	if (!s_wtWasOn)
+		screen_printf("WRIST HUD TUNING: reach the other hand to a panel, hold TRIGGER or GRIP to move/turn it; stick up/down = size");
+	s_wtWasOn = true;
+
+	int sel = -1; bool grabbing = false;
+	if (VR_UpdateWristTuneGrab(&sel, &grabbing)) s_dirty = true;
+	if (sel >= 0) s_lastSel = sel;
+	VR_SetWristTuneMode(true, sel);
+	if (s_wasGrabbing && !grabbing) vr_wt_print(s_lastSel);   // put down: where it ended up
+	s_wasGrabbing = grabbing;
+
+	// Size: either stick, up/down (whichever is pushed further), so the hand carrying a panel can size it.
+	float rx = 0.f, ry = 0.f, lx = 0.f, ly = 0.f;
+	VR_GetRawHandInput(1, &rx, &ry, nullptr, nullptr, nullptr);
+	VR_GetRawHandInput(0, &lx, &ly, nullptr, nullptr, nullptr);
+	if (fabsf(ly) > fabsf(ry)) ry = ly;
+	if (fabsf(ry) < 0.15f) ry = 0.f; else { const float a = (fabsf(ry) - 0.15f) / 0.85f; ry = ry < 0 ? -a*a : a*a; }
+	if (ry != 0.f && s_lastSel >= 0) {
+		// The two watch panels share one scale, held by the vitals panel: sizing either sizes both.
+		const int sizeSel = s_lastSel == VR_WRIST_TUNE_WEAPON ? VR_WRIST_TUNE_VITALS : s_lastSel;
+		vr_wrist_tune_t t;
+		VR_GetWristTune(sizeSel, &t);
+		t.width *= 1.f + ry * 0.8f * dt;     // up to 80% a second at full deflection
+		if (t.width < 0.02f) t.width = 0.02f;
+		if (t.width > 1.0f)  t.width = 1.0f;
+		VR_SetWristTune(sizeSel, &t);
+		s_dirty = true;
+		s_editing = true;
+	} else if (s_editing) {
+		s_editing = false;
+		vr_wt_print(s_lastSel);
+	}
+}
+
 // Once per frame (eye 0).
 static void vr_update_magwell_tuner(void)
 {
@@ -5231,6 +5350,7 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 	// Cache last successfully rendered 3D weapon so we can hold the pose during
 	// brief frames where get_weapon_display_information returns 0 items (e.g. empty-click).
 	static OGL_ModelData* s_cachedWpnModel    = nullptr;
+	static int            s_cachedWpnGen      = -1;   // g_ogl_model_generation when cached
 	static short          s_cachedWpnColl     = NONE;
 	static short          s_cachedWpnClut     = 0;
 	static int            s_cachedWpnHand     = 0;
@@ -5722,6 +5842,7 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 					oFrame, oMix, oNext);
 			}
 			s_cachedWpnModel    = weaponMdl;
+			s_cachedWpnGen      = g_ogl_model_generation;
 			s_cachedWpnColl     = display_data.collection;
 			s_cachedWpnClut     = 0;
 			s_cachedWpnHand     = hand;
@@ -5739,6 +5860,8 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 
 	// If the game provided no display items this frame but we have a cached 3D weapon,
 	// recalculate its world transform from current VR pose and hold it visible.
+	// Models reloaded (new game / level / plugin MML) since it was cached: the pointer is dead.
+	if (s_cachedWpnModel && s_cachedWpnGen != g_ogl_model_generation) s_cachedWpnModel = nullptr;
 	if (!loopHadItems && s_cachedWpnModel) {
 		float ps[3], fs[3], stage_right[3], stage_up[3];
 		if (VR_GetAimPoseStage(s_cachedWpnHand, ps, fs) &&
@@ -6151,7 +6274,7 @@ void render_view(
 						render_vr_weapon_sprites_3d(view);
 						// Tuner runs on the first eye only -- the eye loop runs twice a frame and
 						// would otherwise double every button edge and every nudge step.
-						if (eye == 0) { ++s_vrFrameNo; vr_update_torso();vr_update_attach_tuner(); vr_update_magwell_tuner(); vr_update_holster_grabs(view); vr_update_magazine_seating(view); vr_update_spin_reload(); }
+						if (eye == 0) { ++s_vrFrameNo; vr_update_torso();vr_update_attach_tuner(); vr_update_magwell_tuner(); vr_update_wrist_tuner(); vr_update_holster_grabs(view); vr_update_magazine_seating(view); vr_update_spin_reload(); }
 						render_vr_holstered_weapons(view);
 						render_vr_hand_visuals(view);   // fists, pouch ammo, mag in hand, magwell ring
 						render_vr_attach_gizmos(view);   // physical-weapon attach-point debug overlay
@@ -6165,6 +6288,37 @@ void render_view(
 							glGetFloatv(GL_PROJECTION_MATRIX, wsProj);
 							glGetFloatv(GL_MODELVIEW_MATRIX, wsView);
 							glGetIntegerv(GL_VIEWPORT, wsViewport);
+						}
+
+						// Wrist HUD: in the world pass, so the fists and guns in front of it hide it.
+						if (VR_WristHudActive()) {
+							float wp[16], wv[16], hs[3];
+							glGetFloatv(GL_PROJECTION_MATRIX, wp);
+							glGetFloatv(GL_MODELVIEW_MATRIX, wv);
+							vr_body_frame bf;
+							if (VR_GetHeadPosStage(hs) && vr_get_body_frame(view, bf)) {
+								// stage metres -> world units: world = origin + roomdir_to_world((s - head) * W)
+								const float W = bf.W, c = (float)bf.cyw, sn = (float)bf.syw;
+								float sw[16] = {
+									-c*W, -sn*W, 0.f, 0.f,     // stage x
+									0.f,  0.f,   W,   0.f,     // stage y (up)
+									sn*W, -c*W,  0.f, 0.f,     // stage z
+									0.f,  0.f,   0.f, 1.f };
+								for (int r = 0; r < 3; ++r)
+									sw[12 + r] = bf.origin[r] - (sw[r]*hs[0] + sw[4 + r]*hs[1] + sw[8 + r]*hs[2]);
+								auto mul = [](const float a[16], const float b[16], float o[16]) {
+									for (int col = 0; col < 4; ++col)
+										for (int row = 0; row < 4; ++row) {
+											float acc = 0.f;
+											for (int k = 0; k < 4; ++k) acc += a[k*4 + row] * b[col*4 + k];
+											o[col*4 + row] = acc;
+										}
+								};
+								float pv[16], m[16];
+								mul(wp, wv, pv);
+								mul(pv, sw, m);
+								VR_PresentWristHud(m);
+							}
 						}
 
 						RasPtr->End();

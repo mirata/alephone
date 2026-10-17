@@ -16,6 +16,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES 1
 #define XR_USE_PLATFORM_ANDROID 1
 
+#include <chrono>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -819,6 +820,7 @@ namespace {
 		/* showAimGizmos    */ 0,     // controller aim diagnostic gizmos (OFF; debug-only, flip to 1 to show)
 		/* experimentalWeapons */ 0,  // physical weapons: opt-in, off by default
 		/* weaponSelectMode */ 0,     // weapon select (Experimental prefs): opt-in
+		/* wristHud         */ 0,     // wrist HUD (Experimental prefs): opt-in
 		/* showAttachGizmos */ 0,     // attach-point gizmos + tuner: CODE-ONLY, flip to 1 to author
 		/* buttonAction     */ {      // default button map (matches the old hardcoded stopgap)
 			VR_ACT_ACTION_USE,       //   A          -> Action / Use
@@ -2174,6 +2176,12 @@ namespace {
 	GLuint s_screenFBO = 0, s_screenTex = 0, s_screenDepth = 0;
 	GLuint s_quadProg = 0, s_quadVAO = 0, s_quadVBO = 0;
 	GLint  s_quadTexLoc = -1, s_quadMVPLoc = -1, s_quadPhiLoc = -1, s_quadRLoc = -1;
+	GLint  s_quadMaskLoc = -1;   // uMask[2]: areas cut out (wrist HUD panels)
+	// Wrist HUD: where its panels are in the HUD layer this frame (texture uv: u0,v0,u1,v1) and their shape.
+	float  s_wristUV[2][4]    = {};
+	float  s_wristAspect[2]   = { 0.f, 0.f };   // 0 until the HUD has reported the panel once
+	float  s_wristPxW[2]      = { 0.f, 0.f };   // HUD pixel width of each panel (for one shared scale)
+	bool   s_wristValid[2]    = { false, false };
 	// A curve needs geometry to bend, and the flat quad is only two triangles, so the menu/terminal
 	// panel gets its own horizontally-tessellated strip. Only x is subdivided -- a vertical cylinder
 	// does not bend in y.
@@ -2246,7 +2254,13 @@ namespace {
 			"#version 300 es\n"
 			"precision mediump float;\n"
 			"in vec2 vUV; out vec4 o; uniform sampler2D uTex;\n"
-			"void main(){ o = texture(uTex, vUV); }\n";
+			"uniform vec4 uMask[2];\n"   // wrist HUD: HUD areas drawn on the wrists instead (u0,v0,u1,v1; empty = none)
+			"void main(){\n"
+			"  for (int i = 0; i < 2; ++i)\n"
+			"    if (uMask[i].z > uMask[i].x && vUV.x >= uMask[i].x && vUV.x <= uMask[i].z &&\n"
+			"        vUV.y >= uMask[i].y && vUV.y <= uMask[i].w) discard;\n"
+			"  o = texture(uTex, vUV);\n"
+			"}\n";
 		GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
 		s_quadProg = glCreateProgram();
 		glAttachShader(s_quadProg, v); glAttachShader(s_quadProg, f); glLinkProgram(s_quadProg);
@@ -2255,6 +2269,7 @@ namespace {
 		s_quadMVPLoc = glGetUniformLocation(s_quadProg, "uMVP");
 		s_quadPhiLoc = glGetUniformLocation(s_quadProg, "uCurvePhi");
 		s_quadRLoc   = glGetUniformLocation(s_quadProg, "uCurveR");
+		s_quadMaskLoc = glGetUniformLocation(s_quadProg, "uMask");
 		const float quad[] = { -1,-1,  1,-1,  1,1,  -1,-1,  1,1,  -1,1 };
 		glGenVertexArrays(1, &s_quadVAO);
 		glGenBuffers(1, &s_quadVBO);
@@ -2405,12 +2420,22 @@ extern "C" void VR_PresentHudEye(int eye)
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, s_hudTex);
 	glUniform1i(s_quadTexLoc, 0);
+	// Wrist HUD: the panels on the wrists are not also drawn here.
+	float masks[8] = { 0 };
+	if (VR_WristHudActive())
+		for (int i = 0; i < VR_WRIST_REGION_COUNT; ++i)
+			if (s_wristValid[i]) for (int k = 0; k < 4; ++k) masks[i*4 + k] = s_wristUV[i][k];
+	if (s_quadMaskLoc >= 0) glUniform4fv(s_quadMaskLoc, 2, masks);
 	// Curving the HUD pulls the corner readouts in toward you rather than leaving them flat out at
 	// the edge of vision. D is the same distance the plane is placed at, so the ratio reads the same
 	// here as it does on the menu panel.
 	const GLsizei hudVerts = bindCurvedSurface(hw, D, s_settings.hudCurvature);
 	glDrawArrays(GL_TRIANGLES, 0, hudVerts);
 	glBindVertexArray(0);
+	if (s_quadMaskLoc >= 0) {   // the program is shared: leave it unmasked for everyone else
+		const float none[8] = { 0 };
+		glUniform4fv(s_quadMaskLoc, 2, none);
+	}
 	glDisable(GL_BLEND);
 }
 
@@ -2453,6 +2478,7 @@ extern "C" int      VR_MapLayerHeight(void) { return kMapH; }
 extern "C" void VR_PresentMapEye(int eye)
 {
 	if (!s_active || !s_headPoseValid || !s_vrMapActive || !s_mapFBO) return;
+	if (VR_WristHudActive()) return;   // drawn over the off-hand wrist by VR_PresentWristHudEye
 
 	glViewport(0, 0, s_eyeW, s_eyeH);
 	glDisable(GL_SCISSOR_TEST);
@@ -2524,6 +2550,655 @@ extern "C" void VR_PresentMapEye(int eye)
 	}
 
 	glBindVertexArray(0);
+}
+
+// ------------------------------------------------------------ Wrist HUD ----
+// Daniel, 2026-10-17: little projectors on the wrists. The HUD's vitals panel (health, oxygen, motion
+// sensor) floats over the dominant (weapon) wrist, the weapon panel over the other, and when the map is
+// open it rises from that wrist. Daniel, same day: the panels lie flat on the back of the wrist like a
+// watch face (you have to look at them), and the map is not a billboard either -- it stands off the wrist
+// at 45 degrees between the top of the wrist and its inner (thumb) side, tilted toward you when you raise
+// the wrist elbow-out to read a watch. Cut straight out of the HUD layer (so it is the HUD art, live), in
+// projector green. Always there, but faint until the face turns toward you.
+namespace {
+	// Sizes (metres) and placement, tunable.
+	constexpr float kWristBack     = 0.07f;   // grip -> middle of the wrist, along the controller's back axis
+	constexpr float kWristSkin     = 0.027f;  // middle of the wrist -> its surface (the emitter)
+	constexpr float kWristMinAlpha = 0.25f;   // facing away
+	constexpr float kWristReach = 0.15f;      // tuning: grab range from the controller nose to a panel's edge
+	// Default placement: Daniel's grab-tuned values (2026-10-17), in the mirrored wrist frame
+	// {x out, y thumb, z forearm, rotation quaternion, width}. The weapon panel's width is derived from
+	// the vitals one (one shared scale, wristDrawnTune); its stored width is only a fallback.
+	const vr_wrist_tune_t kWristTuneDefault[VR_WRIST_TUNE_COUNT] = {
+		{ 0.0792157f, 0.0806447f, -0.0573509f, -0.6049514f, 0.6529721f, -0.2544991f, 0.3780099f, 0.1433470f },  // vitals
+		{ 0.0747495f, 0.0682425f, -0.0658134f, -0.5692487f, 0.6764292f, -0.2933260f, 0.3638122f, 0.1290760f },  // weapon
+		{ 0.2002988f, 0.0568758f, -0.0296484f, -0.6552007f, 0.7248635f, -0.0620054f, 0.2035686f, 0.3119187f },  // map
+	};
+	vr_wrist_tune_t s_wristTuneDefault[VR_WRIST_TUNE_COUNT];
+	vr_wrist_tune_t s_wristTune[VR_WRIST_TUNE_COUNT];
+	bool s_wristTuneInit = false;
+	bool s_wristTuneMode = false;
+	int  s_wristTuneSel  = -1;
+	void ensureWristTune();
+}
+
+extern "C" void VR_GetWristTune(int which, vr_wrist_tune_t* t)
+{
+	ensureWristTune();
+	if (t && which >= 0 && which < VR_WRIST_TUNE_COUNT) *t = s_wristTune[which];
+}
+extern "C" void VR_GetWristTuneDefault(int which, vr_wrist_tune_t* t)
+{
+	ensureWristTune();
+	if (t && which >= 0 && which < VR_WRIST_TUNE_COUNT) *t = s_wristTuneDefault[which];
+}
+extern "C" void VR_SetWristTune(int which, const vr_wrist_tune_t* t)
+{
+	ensureWristTune();
+	if (t && which >= 0 && which < VR_WRIST_TUNE_COUNT) s_wristTune[which] = *t;
+}
+extern "C" void VR_SetWristTuneMode(bool on, int selected) { s_wristTuneMode = on; s_wristTuneSel = selected; }
+extern "C" bool VR_GetWristTuneMode(void) { return s_wristTuneMode && VR_WristHudActive(); }
+
+extern "C" bool VR_WristHudActive(void) { return s_active && s_settings.wristHud != 0; }
+
+extern "C" void VR_ClearWristRegions(void)
+{
+	for (int i = 0; i < VR_WRIST_REGION_COUNT; ++i) s_wristValid[i] = false;
+}
+
+extern "C" void VR_SetWristRegion(int which, float x, float y, float w, float h, float screenW, float screenH)
+{
+	if (which < 0 || which >= VR_WRIST_REGION_COUNT || w <= 0.f || h <= 0.f || screenW <= 0.f || screenH <= 0.f)
+		return;
+	// A couple of pixels' margin so nothing at the very edge is left behind on the head-locked HUD.
+	const float pad = 3.f;
+	x -= pad; y -= pad; w += 2.f*pad; h += 2.f*pad;
+	auto c01 = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
+	// HUD pixels are top-left origin; the layer texture is bottom-left (v = 1 at the top of the HUD).
+	s_wristUV[which][0] = c01(x / screenW);
+	s_wristUV[which][1] = c01(1.f - (y + h) / screenH);
+	s_wristUV[which][2] = c01((x + w) / screenW);
+	s_wristUV[which][3] = c01(1.f - y / screenH);
+	// Shape as it appears on the HUD (the layer is drawn at its own aspect).
+	const float du = (s_wristUV[which][2] - s_wristUV[which][0]) * (float)kHudW;
+	const float dv = (s_wristUV[which][3] - s_wristUV[which][1]) * (float)kHudH;
+	if (du <= 0.f || dv <= 0.f) return;
+	s_wristAspect[which] = du / dv;
+	s_wristPxW[which] = du;
+	s_wristValid[which] = true;
+}
+
+namespace {
+	GLuint s_wristProg = 0;
+	GLint  s_wristMVPLoc = -1, s_wristTexLoc = -1, s_wristUVLoc = -1, s_wristAlphaLoc = -1, s_wristScreenLoc = -1;
+	GLint  s_wristTimeLoc = -1, s_wristAspectLoc = -1, s_wristLinesLoc = -1;
+	// The projector light: a cone from the wrist to the panels, and the glowing emitter.
+	GLuint s_beamProg = 0, s_beamVAO = 0, s_beamVBO = 0;
+	GLint  s_beamMVPLoc = -1, s_beamAlphaLoc = -1, s_beamModeLoc = -1;
+
+	const auto s_wristT0 = std::chrono::steady_clock::now();
+	float wristTime() {
+		return std::chrono::duration<float>(std::chrono::steady_clock::now() - s_wristT0).count();
+	}
+
+	void ensureWristProg() {
+		if (s_wristProg) return;
+		ensureScreenLayer();   // the shared [-1,1] quad VAO
+		// The panels. The watch panels (uScreen 0) are the plain HUD art, premultiplied (GL_ONE, 1-src alpha).
+		// The map (uScreen 1) is the old overlay look (its own colours, screen-blended so its black stays
+		// clear air) with only a faint scanline, band and flicker (Daniel, 2026-10-17: the stronger version
+		// was washed out). No tint, no backing (Daniel,
+		// 2026-10-18: the green is only the emitter and its light).
+		static const char* vs =
+			"#version 300 es\n"
+			"layout(location=0) in vec2 aPos;\n"
+			"uniform mat4 uMVP; uniform vec4 uUV;\n"
+			"out vec2 vUV; out vec2 vLocal;\n"
+			"void main(){ vLocal = aPos*0.5+0.5; vUV = mix(uUV.xy, uUV.zw, vLocal); gl_Position = uMVP * vec4(aPos,0.0,1.0); }\n";
+		static const char* fs =
+			"#version 300 es\n"
+			"precision mediump float;\n"
+			"in vec2 vUV; in vec2 vLocal; out vec4 o;\n"
+			"uniform sampler2D uTex; uniform float uAlpha; uniform int uScreen;\n"
+			"uniform float uTime; uniform float uLines;\n"
+			"void main(){\n"
+			"  vec4 c = texture(uTex, vUV);\n"
+			"  if (uScreen == 0) { float a = c.a * uAlpha; o = vec4(c.rgb * a, a); return; }\n"
+			"  float scan = 0.93 + 0.07 * sin(vLocal.y * uLines * 6.2831 - uTime * 5.0);\n"
+			"  float band = smoothstep(0.0, 0.08, abs(fract(vLocal.y - uTime * 0.35) - 0.5));\n"   // a faint band rolling up
+			"  float flick = 0.97 + 0.03 * sin(uTime * 41.0) * sin(uTime * 17.0);\n"
+			"  float l = dot(c.rgb, vec3(0.30, 0.59, 0.11));\n"
+			"  vec3 base = mix(c.rgb, vec3(l), 0.10) * 1.15;\n"   // the map's own colours, like the old overlay
+			"  vec3 col = base * scan * flick * (1.0 + 0.10 * (1.0 - band));\n"
+			"  o = vec4(col * uAlpha, 1.0);\n"
+			"}\n";
+		GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+		s_wristProg = glCreateProgram();
+		glAttachShader(s_wristProg, v); glAttachShader(s_wristProg, f); glLinkProgram(s_wristProg);
+		glDeleteShader(v); glDeleteShader(f);
+		s_wristMVPLoc    = glGetUniformLocation(s_wristProg, "uMVP");
+		s_wristTexLoc    = glGetUniformLocation(s_wristProg, "uTex");
+		s_wristUVLoc     = glGetUniformLocation(s_wristProg, "uUV");
+		s_wristAlphaLoc  = glGetUniformLocation(s_wristProg, "uAlpha");
+		s_wristScreenLoc = glGetUniformLocation(s_wristProg, "uScreen");
+		s_wristTimeLoc   = glGetUniformLocation(s_wristProg, "uTime");
+		s_wristAspectLoc = glGetUniformLocation(s_wristProg, "uAspect");
+		s_wristLinesLoc  = glGetUniformLocation(s_wristProg, "uLines");
+
+		// Beam: stage-space triangles; aParam.x = 0 at the emitter -> 1 at the panel (mode 0), or a disc's
+		// local coords (mode 1, the emitter glow). Drawn additively.
+		static const char* bvs =
+			"#version 300 es\n"
+			"layout(location=0) in vec3 aPos; layout(location=1) in vec2 aParam;\n"
+			"uniform mat4 uMVP; out vec2 vParam;\n"
+			"void main(){ vParam = aParam; gl_Position = uMVP * vec4(aPos, 1.0); }\n";
+		static const char* bfs =
+			"#version 300 es\n"
+			"precision mediump float;\n"
+			"in vec2 vParam; out vec4 o; uniform float uAlpha; uniform int uMode;\n"
+			"void main(){\n"
+			"  const vec3 cyan = vec3(0.0, 1.0, 0.0);\n"
+			"  float a;\n"
+			"  if (uMode == 2) { o = vec4(1.0, 0.3, 1.0, uAlpha); return; }\n"   // tuning outline
+			"  if (uMode == 1) { float r = length(vParam); if (r > 1.0) discard; a = (1.0 - r) * (1.0 - r); }\n"
+			"  else a = 0.22 * (1.0 - vParam.x) * (1.0 - vParam.x);\n"   // gone by the time it reaches the map
+			"  o = vec4(cyan, a * uAlpha);\n"
+			"}\n";
+		GLuint bv = compile(GL_VERTEX_SHADER, bvs), bf = compile(GL_FRAGMENT_SHADER, bfs);
+		s_beamProg = glCreateProgram();
+		glAttachShader(s_beamProg, bv); glAttachShader(s_beamProg, bf); glLinkProgram(s_beamProg);
+		glDeleteShader(bv); glDeleteShader(bf);
+		s_beamMVPLoc   = glGetUniformLocation(s_beamProg, "uMVP");
+		s_beamAlphaLoc = glGetUniformLocation(s_beamProg, "uAlpha");
+		s_beamModeLoc  = glGetUniformLocation(s_beamProg, "uMode");
+		glGenVertexArrays(1, &s_beamVAO);
+		glGenBuffers(1, &s_beamVBO);
+		glBindVertexArray(s_beamVAO);
+		glBindBuffer(GL_ARRAY_BUFFER, s_beamVBO);
+		glBufferData(GL_ARRAY_BUFFER, 64 * 5 * sizeof(float), nullptr, GL_STREAM_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+		glBindVertexArray(0);
+	}
+
+	inline void v3norm(float v[3]) {
+		const float n = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+		if (n > 1e-6f) { v[0] /= n; v[1] /= n; v[2] /= n; }
+	}
+
+	// A hand's wrist, stage space, from the controller grip pose (X right, Y up through the thumb, Z back
+	// toward the elbow). P = the middle of the wrist; O = the outside of the hand (the back of the wrist:
+	// left -X, right +X); T = the thumb side, the "inner side" that turns toward you when you look at a
+	// watch with your elbow out; Z = up the forearm.
+	struct WristFrame { float P[3], O[3], T[3], Z[3]; float out; };
+	bool wristFrame(int hand, WristFrame& w) {
+		if (hand < 0 || hand > 1 || !s_handValid[hand]) return false;
+		float m[16]; mat_from_pose(m, s_handStage[hand]);
+		const float p[3] = { s_handStage[hand].position.x, s_handStage[hand].position.y, s_handStage[hand].position.z };
+		w.out = hand == 0 ? -1.f : 1.f;
+		for (int k = 0; k < 3; ++k) {
+			w.Z[k] = m[8 + k];
+			w.O[k] = m[k] * w.out;
+			w.T[k] = m[4 + k];
+			w.P[k] = p[k] + w.Z[k] * kWristBack;
+		}
+		return true;
+	}
+
+	inline void v3cross(const float a[3], const float b[3], float o[3]) {
+		o[0] = a[1]*b[2] - a[2]*b[1]; o[1] = a[2]*b[0] - a[0]*b[2]; o[2] = a[0]*b[1] - a[1]*b[0];
+	}
+	inline float v3dot(const float a[3], const float b[3]) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+
+	// The first version's placement (tilt about the forearm, then a roll in the panel's plane), kept to
+	// read old preferences and the defaults. Same frame conventions as wristPanelPose.
+	void legacyPanelPose(const WristFrame& w, const float L[6], bool isMap, float C[3], float r[3], float n[3]) {
+		const float d2r = 3.14159265f / 180.f;
+		const float along = L[0], out = L[1], sideOff = L[2], tilt = L[3], rollDeg = L[4], width = L[5];
+		const float ct = std::cos(tilt * d2r), st = std::sin(tilt * d2r);
+		float side[3], r0[3], u0[3], u[3];
+		for (int k = 0; k < 3; ++k) {
+			n[k]    = w.O[k] * ct + w.T[k] * st;
+			side[k] = w.T[k] * ct - w.O[k] * st;
+			r0[k]   = w.Z[k] * w.out;
+		}
+		v3cross(n, r0, u0);
+		const float roll = (w.out < 0.f ? rollDeg : -rollDeg) * d2r;
+		const float cr = std::cos(roll), sr = std::sin(roll);
+		for (int k = 0; k < 3; ++k) { r[k] = r0[k] * cr + u0[k] * sr; u[k] = -r0[k] * sr + u0[k] * cr; }
+		const float hh = isMap ? 0.5f * width * (float)kMapH / (float)kMapW : 0.f;   // the map hung from its edge
+		for (int k = 0; k < 3; ++k)
+			C[k] = w.P[k] + w.Z[k] * along + n[k] * out + side[k] * sideOff + u[k] * hh;
+	}
+
+	// Rotation helpers: q (x,y,z,w) <-> the panel axes in wrist coordinates.
+	void quatRotate(const float q[4], const float v[3], float o[3]) {
+		const float qv[3] = { q[0], q[1], q[2] };
+		float t[3]; v3cross(qv, v, t);
+		for (int k = 0; k < 3; ++k) t[k] *= 2.f;
+		float c[3]; v3cross(qv, t, c);
+		for (int k = 0; k < 3; ++k) o[k] = v[k] + q[3] * t[k] + c[k];
+	}
+	void quatFromAxes(const float x[3], const float y[3], const float z[3], float q[4]) {
+		const float tr = x[0] + y[1] + z[2];
+		if (tr > 0.f) {
+			const float s = std::sqrt(tr + 1.f) * 2.f;
+			q[3] = 0.25f * s; q[0] = (y[2] - z[1]) / s; q[1] = (z[0] - x[2]) / s; q[2] = (x[1] - y[0]) / s;
+		} else if (x[0] > y[1] && x[0] > z[2]) {
+			const float s = std::sqrt(1.f + x[0] - y[1] - z[2]) * 2.f;
+			q[3] = (y[2] - z[1]) / s; q[0] = 0.25f * s; q[1] = (y[0] + x[1]) / s; q[2] = (z[0] + x[2]) / s;
+		} else if (y[1] > z[2]) {
+			const float s = std::sqrt(1.f + y[1] - x[0] - z[2]) * 2.f;
+			q[3] = (z[0] - x[2]) / s; q[0] = (y[0] + x[1]) / s; q[1] = 0.25f * s; q[2] = (z[1] + y[2]) / s;
+		} else {
+			const float s = std::sqrt(1.f + z[2] - x[0] - y[1]) * 2.f;
+			q[3] = (x[1] - y[0]) / s; q[0] = (z[0] + x[2]) / s; q[1] = (z[1] + y[2]) / s; q[2] = 0.25f * s;
+		}
+		const float n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+		if (n > 1e-6f) for (int k = 0; k < 4; ++k) q[k] /= n;
+	}
+
+	// Where a panel goes: centre C, text right r / up u, normal n (stage space), half extents. Stored in
+	// the wrist's coordinates (O outside of the hand, T thumb side, Z up the forearm), which mirror
+	// between the hands; the text right is flipped on the right wrist so the mirror never mirrors text.
+	void wristPanelPose(const WristFrame& w, const vr_wrist_tune_t& t, float aspect,
+	                    float C[3], float r[3], float u[3], float n[3], float& hw, float& hh) {
+		const float q[4] = { t.qx, t.qy, t.qz, t.qw };
+		const float ex[3] = { 1.f, 0.f, 0.f }, ez[3] = { 0.f, 0.f, 1.f };
+		float rb[3], nb[3];
+		quatRotate(q, ex, rb);
+		quatRotate(q, ez, nb);
+		const float flip = w.out > 0.f ? -1.f : 1.f;
+		for (int k = 0; k < 3; ++k) {
+			r[k] = (w.O[k] * rb[0] + w.T[k] * rb[1] + w.Z[k] * rb[2]) * flip;
+			n[k] =  w.O[k] * nb[0] + w.T[k] * nb[1] + w.Z[k] * nb[2];
+			C[k] =  w.P[k] + w.O[k] * t.x + w.T[k] * t.y + w.Z[k] * t.z;
+		}
+		v3norm(n);
+		v3cross(n, r, u); v3norm(u);
+		v3cross(u, n, r);
+		hw = 0.5f * (t.width > 0.01f ? t.width : 0.01f);
+		hh = hw / (aspect > 0.05f ? aspect : 0.05f);
+	}
+
+	// The inverse: a panel at C with right r and normal n (stage space) on this wrist -> its placement.
+	void wristTuneFromWorld(const WristFrame& w, const float C[3], const float r[3], const float n[3],
+	                        float width, vr_wrist_tune_t& t) {
+		float d[3] = { C[0] - w.P[0], C[1] - w.P[1], C[2] - w.P[2] };
+		t.x = v3dot(d, w.O); t.y = v3dot(d, w.T); t.z = v3dot(d, w.Z);
+		const float flip = w.out > 0.f ? -1.f : 1.f;
+		const float rr[3] = { r[0] * flip, r[1] * flip, r[2] * flip };
+		float rb[3] = { v3dot(rr, w.O), v3dot(rr, w.T), v3dot(rr, w.Z) };
+		float nb[3] = { v3dot(n, w.O),  v3dot(n, w.T),  v3dot(n, w.Z) };
+		v3norm(nb);
+		// square up (r exactly across n)
+		const float dn = v3dot(rb, nb);
+		for (int k = 0; k < 3; ++k) rb[k] -= nb[k] * dn;
+		v3norm(rb);
+		float yb[3]; v3cross(nb, rb, yb);
+		float q[4]; quatFromAxes(rb, yb, nb, q);
+		t.qx = q[0]; t.qy = q[1]; t.qz = q[2]; t.qw = q[3];
+		t.width = width;
+	}
+
+	// A first-version placement, worked through a reference left wrist into the stored form.
+	void wristLegacyToTune(const float L[6], bool isMap, vr_wrist_tune_t& t) {
+		WristFrame w = {};
+		w.out = -1.f;
+		w.O[0] = -1.f; w.T[1] = 1.f; w.Z[2] = 1.f;    // the left controller at rest: O = -X, T = Y, Z = Z
+		float C[3], r[3], n[3];
+		legacyPanelPose(w, L, isMap, C, r, n);
+		wristTuneFromWorld(w, C, r, n, L[5], t);
+	}
+
+	void ensureWristTune() {
+		if (s_wristTuneInit) return;
+		s_wristTuneInit = true;
+		for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i) {
+			s_wristTuneDefault[i] = kWristTuneDefault[i];
+			s_wristTune[i] = s_wristTuneDefault[i];
+		}
+	}
+
+	// Tuning grab: which panel, which hand holds it, and where it sits in that hand.
+	int   s_wtGrabTarget = -1, s_wtGrabHand = -1;
+	float s_wtGrabC[3], s_wtGrabR[3], s_wtGrabN[3];   // panel in the grabbing controller's frame
+	bool  s_wtTrigPrev[2] = { false, false };
+
+	int wristTargetHand(int target) {
+		const int domHand = s_settings.dominantHand ? 0 : 1;
+		return target == VR_WRIST_TUNE_WEAPON ? domHand : 1 - domHand;   // vitals + map: the off hand
+	}
+	// The placement as drawn. The two watch panels share one scale (metres per HUD pixel), set by the
+	// vitals panel's width, so the art is the same size on both wrists.
+	vr_wrist_tune_t wristDrawnTune(int target) {
+		vr_wrist_tune_t t = s_wristTune[target];
+		if (target == VR_WRIST_TUNE_WEAPON && s_wristPxW[VR_WRIST_VITALS] > 0.f && s_wristPxW[VR_WRIST_WEAPON] > 0.f)
+			t.width = s_wristTune[VR_WRIST_TUNE_VITALS].width * s_wristPxW[VR_WRIST_WEAPON] / s_wristPxW[VR_WRIST_VITALS];
+		return t;
+	}
+	float wristTargetAspect(int target) {
+		if (target == VR_WRIST_TUNE_MAP) return (float)kMapW / (float)kMapH;
+		return s_wristAspect[target] > 0.f ? s_wristAspect[target] : 3.f;
+	}
+	bool wristTargetPose(int target, WristFrame& w, float C[3], float r[3], float u[3], float n[3]) {
+		if (!wristFrame(wristTargetHand(target), w)) return false;
+		float hw, hh;
+		wristPanelPose(w, wristDrawnTune(target), wristTargetAspect(target), C, r, u, n, hw, hh);
+		return true;
+	}
+
+	// How far a grab point is from a panel: to the nearest point of its rectangle, not its centre (the map is
+	// 30 cm wide, so reaching its edge used to be out of range). Also hands back its pose for the grab.
+	bool wristGrabDist2(int target, const float gp[3], float& d2, float C[3], float r[3], float n[3]) {
+		WristFrame w; float u[3], hw, hh;
+		if (!wristFrame(wristTargetHand(target), w)) return false;
+		wristPanelPose(w, wristDrawnTune(target), wristTargetAspect(target), C, r, u, n, hw, hh);
+		const float d[3] = { gp[0]-C[0], gp[1]-C[1], gp[2]-C[2] };
+		float a = v3dot(d, r), b = v3dot(d, u);
+		const float c = v3dot(d, n);
+		const float ea = a > hw ? a - hw : (a < -hw ? a + hw : 0.f);
+		const float eb = b > hh ? b - hh : (b < -hh ? b + hh : 0.f);
+		d2 = ea*ea + eb*eb + c*c;
+		return true;
+	}
+	// The grab point of a hand: a little ahead of the grip centre, where the controller's nose is, so the
+	// two controllers don't have to bump to reach a panel.
+	void wristGrabPoint(int h, float gp[3]) {
+		float g[16]; mat_from_pose(g, s_handStage[h]);
+		gp[0] = s_handStage[h].position.x - g[8]*0.05f;
+		gp[1] = s_handStage[h].position.y - g[9]*0.05f;
+		gp[2] = s_handStage[h].position.z - g[10]*0.05f;
+	}
+
+	// A billboard frame at C: square on to the head, world-up. r/u are unit right/up.
+	void billboardAxes(const float C[3], float r[3], float u[3], float n[3]) {
+		const float hp[3] = { s_stageFromHead.position.x, s_stageFromHead.position.y, s_stageFromHead.position.z };
+		n[0] = hp[0]-C[0]; n[1] = hp[1]-C[1]; n[2] = hp[2]-C[2];
+		v3norm(n);
+		const float up[3] = { 0.f, 1.f, 0.f };
+		r[0] = up[1]*n[2] - up[2]*n[1]; r[1] = up[2]*n[0] - up[0]*n[2]; r[2] = up[0]*n[1] - up[1]*n[0];
+		if (r[0]*r[0] + r[1]*r[1] + r[2]*r[2] < 1e-6f) { r[0] = 1.f; r[1] = 0.f; r[2] = 0.f; }   // straight down at it
+		v3norm(r);
+		u[0] = n[1]*r[2] - n[2]*r[1]; u[1] = n[2]*r[0] - n[0]*r[2]; u[2] = n[0]*r[1] - n[1]*r[0];
+	}
+
+	// One hologram panel: centre C, unit axes r (text right), u (text up), n (face normal), half extents.
+	// Returns its corners (BL, BR, TR, TL) for the beam.
+	void drawWristPanel(const float vp[16], const float C[3], const float r[3], const float u[3], const float n[3],
+	                    float hw, float hh, const float uv[4], GLuint tex, bool screen, float alpha,
+	                    float corners[4][3]) {
+		for (int k = 0; k < 3; ++k) {
+			corners[0][k] = C[k] - r[k]*hw - u[k]*hh;
+			corners[1][k] = C[k] + r[k]*hw - u[k]*hh;
+			corners[2][k] = C[k] + r[k]*hw + u[k]*hh;
+			corners[3][k] = C[k] - r[k]*hw + u[k]*hh;
+		}
+		float model[16] = {
+			r[0]*hw, r[1]*hw, r[2]*hw, 0,
+			u[0]*hh, u[1]*hh, u[2]*hh, 0,
+			n[0], n[1], n[2], 0,
+			C[0], C[1], C[2], 1 };
+		float mvp[16]; mat_mul(mvp, vp, model);
+
+		glUseProgram(s_wristProg);
+		glBindVertexArray(s_quadVAO);
+		glUniformMatrix4fv(s_wristMVPLoc, 1, GL_FALSE, mvp);
+		glUniform4fv(s_wristUVLoc, 1, uv);
+		glUniform1f(s_wristAlphaLoc, alpha);
+		glUniform1i(s_wristScreenLoc, screen ? 1 : 0);
+		glUniform1f(s_wristTimeLoc, wristTime());
+		glUniform1f(s_wristAspectLoc, hw / hh);
+		glUniform1f(s_wristLinesLoc, 2.f * hh / 0.0025f);   // a scanline every 2.5 mm
+		glBindTexture(GL_TEXTURE_2D, tex);
+		if (screen) glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+		else        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+	}
+
+	// The projector light from emitter E to a panel stack (bottom corners of the lowest panel, top corners
+	// of the highest): four faint sides fading toward the panels, and a glow at the emitter.
+	void drawWristBeam(const float vp[16], const float E[3], const float bl[3], const float br[3],
+	                   const float tr[3], const float tl[3], float alpha) {
+		const float* ring[4] = { bl, br, tr, tl };
+		float vb[64 * 5]; int nv = 0;
+		auto put = [&](const float p[3], float a, float b) {
+			vb[nv*5+0] = p[0]; vb[nv*5+1] = p[1]; vb[nv*5+2] = p[2]; vb[nv*5+3] = a; vb[nv*5+4] = b; ++nv;
+		};
+		for (int i = 0; i < 4; ++i) { put(E, 0.f, 0.f); put(ring[i], 1.f, 0.f); put(ring[(i+1) & 3], 1.f, 0.f); }
+		const int beamVerts = nv;
+		// The emitter: a soft disc square on to the eyes.
+		float r[3], u[3], n[3];
+		billboardAxes(E, r, u, n);
+		const float g = 0.012f;
+		float q[4][3];
+		for (int k = 0; k < 3; ++k) {
+			q[0][k] = E[k] - r[k]*g - u[k]*g; q[1][k] = E[k] + r[k]*g - u[k]*g;
+			q[2][k] = E[k] + r[k]*g + u[k]*g; q[3][k] = E[k] - r[k]*g + u[k]*g;
+		}
+		const float qp[4][2] = { {-1,-1}, {1,-1}, {1,1}, {-1,1} };
+		const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+		for (int i = 0; i < 6; ++i) put(q[idx[i]], qp[idx[i]][0], qp[idx[i]][1]);
+
+		glUseProgram(s_beamProg);
+		glBindVertexArray(s_beamVAO);
+		glBindBuffer(GL_ARRAY_BUFFER, s_beamVBO);
+		glBufferSubData(GL_ARRAY_BUFFER, 0, nv * 5 * sizeof(float), vb);
+		glUniformMatrix4fv(s_beamMVPLoc, 1, GL_FALSE, vp);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE);   // light adds
+		glUniform1f(s_beamAlphaLoc, alpha);
+		glUniform1i(s_beamModeLoc, 0);
+		glDrawArrays(GL_TRIANGLES, 0, beamVerts);
+		glUniform1f(s_beamAlphaLoc, 0.6f + 0.4f * alpha);
+		glUniform1i(s_beamModeLoc, 1);
+		glDrawArrays(GL_TRIANGLES, beamVerts, 6);
+	}
+
+	// Faint when the back of the wrist is turned away, full when it faces you.
+	float wristFacingAlpha(const float P[3], const float N[3]) {
+		const float hp[3] = { s_stageFromHead.position.x, s_stageFromHead.position.y, s_stageFromHead.position.z };
+		float d[3] = { hp[0]-P[0], hp[1]-P[1], hp[2]-P[2] };
+		v3norm(d);
+		const float f = d[0]*N[0] + d[1]*N[1] + d[2]*N[2];
+		float t = (f - 0.1f) / 0.4f;
+		t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+		t = t * t * (3.f - 2.f * t);
+		return kWristMinAlpha + (1.f - kWristMinAlpha) * t;
+	}
+}
+
+extern "C" void VR_SetWristTuneLegacy(int which, float along, float out, float side, float tilt, float roll, float width)
+{
+	ensureWristTune();
+	if (which < 0 || which >= VR_WRIST_TUNE_COUNT) return;
+	const float L[6] = { along, out, side, tilt, roll, width };
+	wristLegacyToTune(L, which == VR_WRIST_TUNE_MAP, s_wristTune[which]);
+}
+
+extern "C" bool VR_UpdateWristTuneGrab(int* selected, bool* grabbing)
+{
+	ensureWristTune();
+	bool moved = false;
+	for (int h = 0; h < 2; ++h) {
+		const float press = s_trigger[h] > s_grip[h] ? s_trigger[h] : s_grip[h];   // trigger or grip
+		const bool down = press > 0.6f, held = press > 0.4f;
+		const bool rising = down && !s_wtTrigPrev[h];
+		s_wtTrigPrev[h] = held;
+		if (!s_handValid[h]) continue;
+		float g[16]; mat_from_pose(g, s_handStage[h]);
+		const float gp[3] = { s_handStage[h].position.x, s_handStage[h].position.y, s_handStage[h].position.z };
+		const float GX[3] = { g[0], g[1], g[2] }, GY[3] = { g[4], g[5], g[6] }, GZ[3] = { g[8], g[9], g[10] };
+
+		if (s_wtGrabHand == h) {
+			if (!held) { s_wtGrabHand = -1; s_wtGrabTarget = -1; continue; }   // let go: it stays
+			// Carried: the panel keeps the place and turn it had in this hand when grabbed.
+			float C[3], r[3], n[3];
+			for (int k = 0; k < 3; ++k) {
+				C[k] = gp[k] + GX[k]*s_wtGrabC[0] + GY[k]*s_wtGrabC[1] + GZ[k]*s_wtGrabC[2];
+				r[k] = GX[k]*s_wtGrabR[0] + GY[k]*s_wtGrabR[1] + GZ[k]*s_wtGrabR[2];
+				n[k] = GX[k]*s_wtGrabN[0] + GY[k]*s_wtGrabN[1] + GZ[k]*s_wtGrabN[2];
+			}
+			WristFrame w;
+			if (wristFrame(wristTargetHand(s_wtGrabTarget), w)) {
+				wristTuneFromWorld(w, C, r, n, s_wristTune[s_wtGrabTarget].width, s_wristTune[s_wtGrabTarget]);
+				moved = true;
+			}
+			continue;
+		}
+		if (!rising || s_wtGrabHand >= 0) continue;
+		// Grab the nearest panel on the OTHER wrist within reach.
+		int best = -1; float bestD2 = kWristReach * kWristReach;
+		float bC[3], bR[3], bN[3];
+		float tip[3]; wristGrabPoint(h, tip);
+		for (int t = 0; t < VR_WRIST_TUNE_COUNT; ++t) {
+			if (wristTargetHand(t) == h) continue;
+			float C[3], r[3], n[3], d2;
+			if (!wristGrabDist2(t, tip, d2, C, r, n)) continue;
+			if (d2 < bestD2) {
+				bestD2 = d2; best = t;
+				for (int k = 0; k < 3; ++k) { bC[k] = C[k]; bR[k] = r[k]; bN[k] = n[k]; }
+			}
+		}
+		if (best < 0) continue;
+		s_wtGrabTarget = best; s_wtGrabHand = h;
+		const float d[3] = { bC[0]-gp[0], bC[1]-gp[1], bC[2]-gp[2] };
+		s_wtGrabC[0] = v3dot(d, GX);  s_wtGrabC[1] = v3dot(d, GY);  s_wtGrabC[2] = v3dot(d, GZ);
+		s_wtGrabR[0] = v3dot(bR, GX); s_wtGrabR[1] = v3dot(bR, GY); s_wtGrabR[2] = v3dot(bR, GZ);
+		s_wtGrabN[0] = v3dot(bN, GX); s_wtGrabN[1] = v3dot(bN, GY); s_wtGrabN[2] = v3dot(bN, GZ);
+	}
+
+	// What is selected: the panel being carried, else the one nearest either hand within reach.
+	int sel = s_wtGrabTarget;
+	if (sel < 0) {
+		float bestD2 = kWristReach * kWristReach;
+		for (int h = 0; h < 2; ++h) {
+			if (!s_handValid[h]) continue;
+			float tip[3]; wristGrabPoint(h, tip);
+			for (int t = 0; t < VR_WRIST_TUNE_COUNT; ++t) {
+				if (wristTargetHand(t) == h) continue;
+				float C[3], r[3], n[3], d2;
+				if (!wristGrabDist2(t, tip, d2, C, r, n)) continue;
+				if (d2 < bestD2) { bestD2 = d2; sel = t; }
+			}
+		}
+	}
+	if (selected) *selected = sel;
+	if (grabbing) *grabbing = s_wtGrabTarget >= 0;
+	return moved;
+}
+
+extern "C" void VR_PresentWristHud(const float stageToClip[16])
+{
+	if (!VR_WristHudActive() || !s_headPoseValid) return;
+	ensureWristTune();
+	const bool anyPanel = s_wristValid[VR_WRIST_VITALS] || s_wristValid[VR_WRIST_WEAPON];
+	const bool map = s_vrMapActive && s_mapFBO;
+	if (!anyPanel && !map) return;
+	if (!s_wristTuneMode && !anyPanel && !map) return;
+	ensureHudLayer();
+	ensureWristProg();
+
+	// Mid world pass: keep everything as the rasterizer (and the GLES shim, which tracks its own program)
+	// left it.
+	GLint prevProg = 0, prevVAO = 0, prevBuf = 0, prevActive = 0, prevTex = 0, prevSrcRGB = 0, prevDstRGB = 0,
+	      prevSrcA = 0, prevDstA = 0, prevDepthFunc = 0;
+	GLboolean prevDepthMask = GL_TRUE;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuf);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &prevSrcRGB); glGetIntegerv(GL_BLEND_DST_RGB, &prevDstRGB);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &prevSrcA); glGetIntegerv(GL_BLEND_DST_ALPHA, &prevDstA);
+	glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+	const GLboolean prevBlend = glIsEnabled(GL_BLEND), prevDepth = glIsEnabled(GL_DEPTH_TEST),
+	                prevCull = glIsEnabled(GL_CULL_FACE);
+
+	glEnable(GL_DEPTH_TEST);      // behind the fists and guns
+	glDepthFunc(GL_LEQUAL);
+	glDepthMask(GL_FALSE);
+	glDisable(GL_CULL_FACE);
+	glEnable(GL_BLEND);
+	glUseProgram(s_wristProg);
+	glUniform1i(s_wristTexLoc, 0);
+	float vp[16];
+	for (int k = 0; k < 16; ++k) vp[k] = stageToClip[k];
+
+	const int domHand = s_settings.dominantHand ? 0 : 1;   // 0 = left
+	const bool tuning = VR_GetWristTuneMode();
+	auto cornersOf = [](const float C[3], const float r[3], const float u[3], float hw, float hh, float out[4][3]) {
+		for (int k = 0; k < 3; ++k) {
+			out[0][k] = C[k] - r[k]*hw - u[k]*hh; out[1][k] = C[k] + r[k]*hw - u[k]*hh;
+			out[2][k] = C[k] + r[k]*hw + u[k]*hh; out[3][k] = C[k] - r[k]*hw + u[k]*hh;
+		}
+	};
+	for (int target = 0; target < VR_WRIST_TUNE_COUNT; ++target) {
+		const bool isMap = target == VR_WRIST_TUNE_MAP;
+		const int region = isMap ? -1 : target;             // VR_WRIST_VITALS / VR_WRIST_WEAPON
+		const int hand = wristTargetHand(target);
+		const bool show = isMap ? map : s_wristValid[region];
+		if (!show && !tuning) continue;
+		if (!isMap && !s_wristValid[region] && tuning && s_wristAspect[region] <= 0.f) continue;
+		WristFrame w;
+		if (!wristFrame(hand, w)) continue;
+		const float aspect = isMap ? (float)kMapW / (float)kMapH : s_wristAspect[region];
+		float C[3], r[3], u[3], n[3], hw, hh, cs[4][3];
+		wristPanelPose(w, wristDrawnTune(target), aspect, C, r, u, n, hw, hh);
+		cornersOf(C, r, u, hw, hh, cs);
+		const float facing = wristFacingAlpha(C, n);
+
+		if (show && isMap) {
+			// Only the map is projected: the light first, so it goes under it. The emitter sits on the back
+			// of the wrist, leaning a little toward the thumb the way a hand sits on a controller.
+			float E[3];
+			for (int k = 0; k < 3; ++k) E[k] = w.P[k] + (w.O[k] * 0.94f + w.T[k] * 0.34f) * kWristSkin;
+			const float alpha = 0.5f + 0.5f * facing;
+			drawWristBeam(vp, E, cs[0], cs[1], cs[2], cs[3], alpha);
+			const float full[4] = { 0.f, 0.f, 1.f, 1.f };   // lines on clear air
+			drawWristPanel(vp, C, r, u, n, hw, hh, full, s_mapTex, true, alpha, cs);
+		} else if (show) {
+			drawWristPanel(vp, C, r, u, n, hw, hh, s_wristUV[region], s_hudTex, false, facing, cs);
+		}
+
+		if (tuning) {
+			// The outline of where it goes, and a tick on its top edge so its rotation reads.
+			float vb[8 * 5]; int nv = 0;
+			auto put = [&](const float q[3]) { for (int k = 0; k < 3; ++k) vb[nv*5+k] = q[k]; vb[nv*5+3] = vb[nv*5+4] = 0.f; ++nv; };
+			for (int c = 0; c < 4; ++c) put(cs[c]);
+			float tm[3], tt[3];
+			for (int k = 0; k < 3; ++k) { tm[k] = C[k] + u[k]*hh; tt[k] = tm[k] + u[k]*hh*0.4f + u[k]*0.01f; }
+			put(tm); put(tt);
+			glUseProgram(s_beamProg);
+			glBindVertexArray(s_beamVAO);
+			glBindBuffer(GL_ARRAY_BUFFER, s_beamVBO);
+			glBufferSubData(GL_ARRAY_BUFFER, 0, nv * 5 * sizeof(float), vb);
+			glUniformMatrix4fv(s_beamMVPLoc, 1, GL_FALSE, vp);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glUniform1i(s_beamModeLoc, 2);
+			glUniform1f(s_beamAlphaLoc, target == s_wristTuneSel ? 0.95f : 0.35f);
+			glLineWidth(target == s_wristTuneSel ? 3.f : 1.5f);
+			glDrawArrays(GL_LINE_LOOP, 0, 4);
+			glDrawArrays(GL_LINES, 4, 2);
+			glLineWidth(1.f);
+		}
+	}
+
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+	glActiveTexture((GLenum)prevActive);
+	glBindVertexArray((GLuint)prevVAO);
+	glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prevBuf);
+	glUseProgram((GLuint)prevProg);
+	glBlendFuncSeparate((GLenum)prevSrcRGB, (GLenum)prevDstRGB, (GLenum)prevSrcA, (GLenum)prevDstA);
+	if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+	if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+	if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+	glDepthFunc((GLenum)prevDepthFunc);
+	glDepthMask(prevDepthMask);
 }
 
 // ----------------------------------------------------------- dim pass ----
@@ -3715,6 +4390,17 @@ extern "C" bool VR_GetButtonY(void)            { return false; }
 extern "C" bool VR_GetMoveStickClick(void)     { return false; }
 extern "C" bool VR_GetTurnStickClick(void)       { return false; }
 extern "C" void VR_SetMapActive(bool, bool)      {}
+extern "C" bool VR_WristHudActive(void)          { return false; }
+extern "C" void VR_ClearWristRegions(void)       {}
+extern "C" void VR_SetWristRegion(int, float, float, float, float, float, float) {}
+extern "C" void VR_PresentWristHud(const float*) {}
+extern "C" void VR_GetWristTune(int, vr_wrist_tune_t* t)        { if (t) *t = vr_wrist_tune_t{}; }
+extern "C" void VR_GetWristTuneDefault(int, vr_wrist_tune_t* t) { if (t) *t = vr_wrist_tune_t{}; }
+extern "C" void VR_SetWristTune(int, const vr_wrist_tune_t*)    {}
+extern "C" void VR_SetWristTuneMode(bool, int)                  {}
+extern "C" void VR_SetWristTuneLegacy(int, float, float, float, float, float, float) {}
+extern "C" bool VR_UpdateWristTuneGrab(int* s, bool* g) { if (s) *s = -1; if (g) *g = false; return false; }
+extern "C" bool VR_GetWristTuneMode(void)                       { return false; }
 extern "C" unsigned VR_MapLayerFramebuffer(void) { return 0; }
 extern "C" int  VR_MapLayerWidth(void)         { return 0; }
 extern "C" int  VR_MapLayerHeight(void)        { return 0; }

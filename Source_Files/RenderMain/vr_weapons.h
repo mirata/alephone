@@ -341,6 +341,9 @@ bool VR_PlayMagSound(short weapon_type, int well, int event);   // false if none
 // MAGWELL TUNING mode (entered from the in-game menu, persisted): the sticks move and resize the held
 // gun's magwells and two-handed grab spot instead of moving the player.
 void VR_SetMagwellTuneMode(bool on);
+// Wrist HUD tuning (render.cpp): toggled from the pause menu; takes the sticks while on.
+void VR_ToggleWristTuning(void);
+bool VR_WristTuningOn(void);
 bool VR_GetMagwellTuneMode(void);          // false unless physical weapons are active
 
 // The player's own tuned attach points (magwells, grab spots), kept apart from the MML defaults exactly

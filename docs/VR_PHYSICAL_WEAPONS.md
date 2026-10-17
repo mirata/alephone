@@ -81,6 +81,49 @@ cycling had never been disabled in this mode.
 
 ### Open -- Daniel's list (add new items here)
 
+- 2026-10-17 (deployed, awaiting confirm): a loose main mag also flicks out on a DOWNWARD snap
+  (world-down speed > 2 m/s, or the upward stop-jolt > 25 m/s^2 after a > 1 m/s downward swing), any gun
+  orientation. NEW Experimental pref "Wrist HUD" (`wristHud`, XML `wrist_hud`): the Enhanced HUD reports
+  its two panels (`Screen:vr_wrist_region("vitals"|"weapon", x,y,w,h)`, guarded by `Screen.vr_wrist_hud`;
+  added to M1/M2/Inf Enhanced HUD scripts); they are cut out of the head-locked HUD (uMask in the quad
+  shader) and drawn by `VR_PresentWristHudEye` (vr_openxr.cpp) as billboards off the back of the wrist:
+  vitals on the dominant, weapon on the other, map (screen-blend, 30 cm) stacked above the weapon panel.
+  Faint (25%) unless the back of the wrist faces you. Tunables kWrist* in vr_openxr.cpp. Basic HUD and the
+  classic non-Lua HUD report nothing -> stay head-locked. Projector look (same day): additive cyan light
+  cone from a glowing emitter dot on the wrist to the panel stack, panels tinted cyan with 2.5 mm drifting
+  scanlines, a rolling bright band, slight flicker, faint backing and a glowing frame (wrist + beam shaders).
+  Then: no billboards. Panels lie FLAT on the back of the wrist like a watch face (`WristFrame` from the grip
+  pose: face = outside of the hand leaning 20 deg to the thumb; text runs along the forearm, up = away from
+  the thumb), 12 cm long, 3 cm up the forearm. The map stands off that wrist at 45 deg between the top and
+  the thumb side, near edge at the wrist. All hologram colour is pure green (0,1,0).
+  2026-10-18: no green tint/backing/border anywhere; green is only the emitter + light cone, and those are
+  map-only. Watch panels = plain HUD art, 10 cm, turned 90 deg CCW on the left wrist / CW on the right. Map
+  keeps scanlines/band/flicker in its own colours. Flick: Daniel's flick = sudden DOWN then UP -> triggers
+  on a reversal (moving up > 0.25 m/s within 250 ms of a > 0.9 m/s downward swing), plus muzzle pitching
+  down >= 30 deg at > 250 deg/s, plus a straight downward speed > 2.2 m/s. (2026-10-17's version never fired.)
+  Then: placement is per panel `vr_wrist_tune_t` {along, out, side, tilt, roll, width} in a mirrored wrist
+  frame (defaults `kWristTuneDefault`, vr_openxr.cpp); pause menu WRIST HUD TUNING / RESET WRIST HUD (menu
+  now also shows when only the wrist HUD is on); tuner `vr_update_wrist_tuner` (render.cpp), saved as
+  `<wrist_panel panel= .../>` in prefs and logged as "WRIST TUNE n:" on exit -> copy into the defaults.
+  Drawn INSIDE the world pass (before RasPtr->End, `VR_PresentWristHud(stageToClip)`) depth-tested so fists
+  and guns hide it; all GL state saved/restored. Map desaturated 65% toward grey; beam fades to 0 at the map.
+  Then: tilt/roll stick tuning was unusable (no yaw axis; Daniel could not turn the map to face him).
+  Placement is now position + quaternion in the mirrored wrist frame (O outside, T thumb, Z forearm;
+  text-right flipped on the right wrist), `vr_wrist_tune_t {x,y,z,qx,qy,qz,qw,width}`. Tuning = hold the
+  OTHER hand's trigger near a panel (25 cm) and it rides that hand; R stick up/down = size. Daniel's
+  2026-10-18 tuned values (old along/out/side/tilt/roll form) are the defaults (`kWristLegacyDefault`,
+  converted at startup); old prefs still load (`VR_SetWristTuneLegacy`). Conversion verified numerically.
+  2026-10-17: grabbing was finicky -> reach measured from the controller nose (5 cm ahead of the grip) to
+  the panel's nearest EDGE within 15 cm (was centre within 25 cm, which missed the 30 cm map), and grip
+  works as well as trigger. Map hologram toned down to the old overlay look (10% desat, faint scanlines).
+  Then: SWAPPED wrists -- vitals (health/oxygen/motion sensor) now on the OFF hand with the map so the
+  radar is readable while aiming; weapon panel on the dominant wrist (`wristTargetHand`). The two watch
+  panels share one scale (metres per HUD pixel) set by the vitals width (`wristDrawnTune`); sizing either
+  in tuning sizes both; either stick sizes. Daniel's grab-tuned values are now `kWristTuneDefault`
+  (quaternion form). Also fixed a SIGSEGV on quit -> new game: render.cpp's held-weapon cache
+  (`s_cachedWpnModel`) kept an OGL_ModelData* across the MML model rebuild; now invalidated by
+  `g_ogl_model_generation` (bumped in OGL_Model_Def.cpp on delete/add/unload).
+
 - 2026-10-16 (deployed, awaiting confirm): fusion pistol charged with no magazine -> an empty
   manual-reload gun's charging trigger now dry-clicks instead of charging (`handle_trigger_down`), and
   ejecting mid-charge kills the charge + charging sound (`vr_enforce_empty_wells`). Weapon select:

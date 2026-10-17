@@ -193,6 +193,7 @@ void OGL_ResetModelSkins(bool Clear_OGL_Txtrs);
 int OGL_CountModels(short Collection);
 void OGL_LoadModels(short Collection);
 void OGL_UnloadModels(short Collection);
+extern int g_ogl_model_generation;   // changes whenever a held OGL_ModelData* may be stale
 
 // Warm the persistent geometry cache for every model currently in MdlList without any GL work.
 // Call once at startup (after the model MML is parsed) so the expensive .md3 parse happens behind

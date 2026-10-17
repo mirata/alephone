@@ -109,6 +109,9 @@ typedef struct {
 	int   weaponSelectMode; // 1 = WEAPON SELECT (Experimental prefs, needs experimentalWeapons): hold X or A (the
 	                        //     one not bound to Use) and flick the turn stick up/down to choose ONE weapon type;
 	                        //     only its holsters show, and a free hand's grip anywhere pulls it into that hand.
+	int   wristHud;         // 1 = WRIST HUD (Experimental prefs): the HUD's vitals panel (health, oxygen, radar)
+	                        //     rides the dominant wrist, its weapon panel and the map the other one, as
+	                        //     hand-projected holograms; the head-locked HUD drops those panels.
 	int   showAttachGizmos; // 1 = draw physical-weapon attach-point gizmos + enable the in-headset tuner
 	                        //     (docs/VR_PHYSICAL_WEAPONS.md). CODE-ONLY authoring aid: no preference,
 	                        //     not persisted, and only active while experimentalWeapons is on -- flip
@@ -524,6 +527,39 @@ void     VR_PresentHudEye(int eye);
 // `translucent` mirrors map_is_translucent(): false = solid panel (world hidden, opaque black fill);
 // true = screen-blend map (black becomes transparent, colored lines float over the world).
 void     VR_SetMapActive(bool active, bool translucent);
+
+// Wrist HUD (vr_settings_t::wristHud). The HUD script reports where its panels are in the HUD layer each
+// frame (Lua: Screen:vr_wrist_region); those areas are cut out of the head-locked HUD and drawn on the
+// wrists instead by VR_PresentWristHudEye. Regions are in HUD-screen pixels (top-left origin) of a
+// screenW x screenH screen. VR_ClearWristRegions runs before each HUD draw; a HUD that reports nothing
+// stays entirely head-locked.
+enum { VR_WRIST_VITALS = 0, VR_WRIST_WEAPON = 1, VR_WRIST_REGION_COUNT = 2 };
+bool     VR_WristHudActive(void);
+void     VR_ClearWristRegions(void);
+void     VR_SetWristRegion(int which, float x, float y, float w, float h, float screenW, float screenH);
+// Drawn INSIDE the world pass (before the rasterizer's End), depth-tested against it so the fists and
+// guns hide it: stageToClip = the world camera's projection * view * (stage metres -> world units).
+// Restores every piece of GL state it touches (the GLES shim tracks its own).
+void     VR_PresentWristHud(const float stageToClip[16]);
+
+// Wrist HUD placement, per panel, in the wrist's own frame (mirrored left/right so one set of numbers
+// reads the same on either wrist). Tuned in-headset from the pause menu (WRIST HUD TUNING: grab a panel
+// with the other hand's trigger and place it) and saved in the preferences. x/y/z = the panel centre from
+// the middle of the wrist, along (outside of the hand, thumb side, up the forearm) in metres; q = its
+// orientation in that frame; width in metres.
+typedef struct vr_wrist_tune_t { float x, y, z, qx, qy, qz, qw, width; } vr_wrist_tune_t;
+// The first version's numbers (along, out, side, tilt, roll, width), still read from old preferences.
+void     VR_SetWristTuneLegacy(int which, float along, float out, float side, float tilt, float roll, float width);
+// Tuning: the trigger of the hand NOT wearing a panel grabs the nearest one (within reach) and carries it
+// until let go. Returns true while anything moved; *selected = the panel grabbed or in reach (-1: none).
+bool     VR_UpdateWristTuneGrab(int* selected, bool* grabbing);
+enum { VR_WRIST_TUNE_VITALS = 0, VR_WRIST_TUNE_WEAPON = 1, VR_WRIST_TUNE_MAP = 2, VR_WRIST_TUNE_COUNT = 3 };
+void     VR_GetWristTune(int which, vr_wrist_tune_t* out);
+void     VR_GetWristTuneDefault(int which, vr_wrist_tune_t* out);
+void     VR_SetWristTune(int which, const vr_wrist_tune_t* t);
+// Tuning mode: every panel's outline is drawn (the selected one bright), the map's even while closed.
+void     VR_SetWristTuneMode(bool on, int selected);
+bool     VR_GetWristTuneMode(void);
 unsigned VR_MapLayerFramebuffer(void);
 int      VR_MapLayerWidth(void);
 int      VR_MapLayerHeight(void);
