@@ -338,6 +338,8 @@ bool VR_WeaponSelectModeActive(void);
 bool VR_WeaponSelectHeld(void);
 int  VR_TakeWeaponSelectStep(void);
 bool VR_TakeWeaponSelectCommit(void);
+// While selecting: the select hand (0 = left) and its wrist twist in degrees (0 upright, + clockwise).
+bool VR_GetWeaponSelectRoll(int* hand, float* deg);
 
 // Screenshot request (VR_ACT_SCREENSHOT). The input tick calls VR_RequestScreenshot() on the button
 // edge; the render eye-loop calls VR_TakeScreenshotIfRequested() once per frame and, if true, reads
@@ -463,6 +465,11 @@ void VR_SetIsDualWield(bool dual);
 // Inform the VR layer whether the current weapon opted out of two-handed grip (MML
 // <no_two_handed_weapon>, e.g. pistol/fusion pistol). When true, VR_IsTwoHandedActive() stays false.
 void VR_SetTwoHandedDisabled(bool disabled);
+// ...but may still be HELD two-handed (pistols): the support grip latches at the weapon's <vr_foregrip>
+// and the support hand is drawn on the gun, while the aim stays one-handed. VR_IsSupportGripActive() is
+// true whenever the support hand holds the gun -- steadying (VR_IsTwoHandedActive) or support-only.
+void VR_SetSupportGripOnly(bool on);
+bool VR_IsSupportGripActive();
 // Per-weapon two-handed angle offset (degrees), pushed each frame from the render seam (0,0 for
 // weapons without an MML <two_handed_offset>). Rotates the two-handed forward returned by
 // VR_GetTwoHandedFwdStage — so BOTH the weapon model and the firing aim pick it up. pitch tilts the
@@ -540,6 +547,9 @@ void     VR_SetWristRegion(int which, float x, float y, float w, float h, float 
 // Drawn INSIDE the world pass (before the rasterizer's End), depth-tested against it so the fists and
 // guns hide it: stageToClip = the world camera's projection * view * (stage metres -> world units).
 // Restores every piece of GL state it touches (the GLES shim tracks its own).
+// Where each hand's MODEL is relative to its controller this frame (stage space, x -> R (x - from) + to,
+// R column-major), so the wrist panels ride the drawn fist / gun. R = NULL: the controller itself.
+void     VR_SetWristAnchor(int hand, const float R[9], const float from[3], const float to[3]);
 void     VR_PresentWristHud(const float stageToClip[16]);
 
 // Wrist HUD placement, per panel, in the wrist's own frame (mirrored left/right so one set of numbers

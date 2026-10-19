@@ -222,6 +222,7 @@ bool  vr_eject_magazine(short player_index, int hand);          // the gun in TH
 bool  vr_reseat_loose_magazine(short player_index, int hand);
 bool  vr_hand_gun(short player_index, int hand, short *weapon_out, short *copy_out);   // copy = which of a pair
 void  vr_swap_pair_triggers(short player_index);                // a pair's two guns trade trigger slots
+void  vr_ready_pair_gun(short player_index, short weapon_type, bool secondary);   // before an empty-hand draw
 short vr_ammo_magazine_size(short ammo_item);                   // rounds in a full magazine of this ammo
 bool  vr_raise_second_weapon(short player_index);
 

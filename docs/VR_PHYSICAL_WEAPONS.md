@@ -123,7 +123,35 @@ cycling had never been disabled in this mode.
   (quaternion form). Also fixed a SIGSEGV on quit -> new game: render.cpp's held-weapon cache
   (`s_cachedWpnModel`) kept an OGL_ModelData* across the MML model rebuild; now invalidated by
   `g_ogl_model_generation` (bumped in OGL_Model_Def.cpp on delete/add/unload).
+  Then: panels ride the DRAWN hand, not the controller (`vr_publish_wrist_anchors` -> `VR_SetWristAnchor`,
+  a stage-space rigid delta applied in `wristFrame`): a fist uses `vr_hand_draw_pose` (pinned to a
+  magazine / the steadied gun); a gun hand learns the gun-in-controller offset one-handed and, while
+  two-handed, places the hand from the gun pose. Panels are now invisible from behind
+  (`kWristMinAlpha` 0, map too). Map emitter moved 2 cm short of the map's bottom edge (was in the fist).
 
+- 2026-10-18 (deployed, awaiting confirm): WEAPON SELECT WRIST DIAL (Daniel's idea). While the select
+  button is held, twisting that wrist picks too: carried weapons spaced evenly 10 o'clock (-60 deg, first)
+  to 2 o'clock, roll from the aim pose vs stage up (`VR_GetWeaponSelectRoll`). First cut was ABSOLUTE
+  (each weapon at a fixed angle) -> pressing and releasing could pick a different weapon. Now RELATIVE:
+  the current weapon sits at the wrist's twist at the press; clockwise = next, anticlockwise = previous,
+  one weapon per 120/(n-1) deg clamped 18..30, stops at the list ends (overshoot slides the anchor so turning
+  back steps back at once), 4 deg give at borders. Stick flicks still work and re-anchor the dial. Haptic tick
+  on the twisting hand. No pref yet; tunables `kWsDialSpan/StepMin/StepMax/Give` in render.cpp. Possible
+  follow-up: a visible arc of weapon icons. Select picture halved (rocket launcher 9 cm, `kWsRefWidthM`).
+  In weapon select mode the holstered set draws SOLID and plain (no ghost/outline/hover rim) while
+  selecting and when looking down; holster setup keeps its outlines.
+- 2026-10-18 (deployed, awaiting confirm): PISTOL SUPPORT GRIP. Pistols / fusion stay one-handed AIM
+  (<no_two_handed_weapon>), but the support hand gripping at the new pistol <vr_foregrip> (under the grip,
+  all 3 games, first guesses) latches a support grip (`VR_IsSupportGripActive`, `VR_SetSupportGripOnly`)
+  and the fist SNAPS to the foregrip point facing the gun's way (foregrip pitch/yaw/roll turn it; yaw/roll
+  mirror for a left gun hand) and rides the gun (`vr_hand_pose_on_gun`). Rifles keep "hold where you took it".
+- 2026-10-17 (deployed, awaiting confirm): (1) letting go of the mag release no longer plays the insert
+  sound (vr_reseat_loose_magazine; M1 rifle + fusion pistols drop on release). (2) M1 rifle magwell
+  mag_hold="palm_up" (held like the pistol mag). (3) DUAL PAIR RELOAD: an empty-hand draw of one gun of a
+  pair always gives the dominant hand the primary gun and the other hand the secondary
+  (vr_ready_pair_gun: trades rounds + mag copies into trigger 0 when needed; identity tracked by
+  s_vr_pair_flipped, flipped by vr_swap_pair_triggers). Before, every draw raised trigger 0, so putting
+  one gun down and drawing "the other" reloaded the same gun twice. M1/Infinity got M2's mag sounds.
 - 2026-10-16 (deployed, awaiting confirm): fusion pistol charged with no magazine -> an empty
   manual-reload gun's charging trigger now dry-clicks instead of charging (`handle_trigger_down`), and
   ejecting mid-charge kills the charge + charging sound (`vr_enforce_empty_wells`). Weapon select:

@@ -1358,6 +1358,10 @@ static void vr_ws_publish(void)
 }
 
 static void vr_update_weapon_select_inner(void);
+// The wrist dial while selecting: the twist (deg) and carried index it is measured from, and the offset
+// (in weapons) it currently stands at. s_wsDialBase -1 = not anchored yet.
+static float s_wsDialAnchor = 0.f;
+static int   s_wsDialBase = -1, s_wsDialOff = 0;
 // Once per frame: the selection (stepping while held, committing on release), shared with the HUD.
 static void vr_update_weapon_select(void)
 {
@@ -1384,14 +1388,56 @@ static void vr_update_weapon_select_inner(void)
 	const bool held = VR_WeaponSelectHeld();
 	// the hand on the turn stick (0 = left), for the clicks
 	const int turnHand = (VR_Settings()->dominantHand ? 0 : 1) ^ (VR_Settings()->switchSticks ? 1 : 0);
+	// The wrist dial, RELATIVE (Daniel, 2026-10-18): at the press the current weapon sits at the wrist's
+	// current twist; turning clockwise from there steps forward through the carried weapons, anticlockwise
+	// back, one weapon per kWsDialStep-ish degrees (the list spread over about 10-to-2 o'clock, but no
+	// tighter or wider than the clamps), stopping at the ends. A few degrees' give at each border so it does
+	// not chatter. The stick flicks re-anchor it where the wrist is.
+	static const float kWsDialSpan = 120.f, kWsDialStepMin = 18.f, kWsDialStepMax = 30.f, kWsDialGive = 4.f;
+	int dialHand = 0; float dialDeg = 0.f;
+	const bool dialOk = held && carried.size() >= 2 && VR_GetWeaponSelectRoll(&dialHand, &dialDeg);
+	const float dialStep = carried.size() >= 2
+		? std::min(kWsDialStepMax, std::max(kWsDialStepMin, kWsDialSpan / (float)(carried.size() - 1))) : 1.f;
+	auto candidateIdx = [&]() {
+		const int i = (int)(std::find(carried.begin(), carried.end(), s_wsCandidate) - carried.begin());
+		return i >= (int)carried.size() ? 0 : i;
+	};
+	auto dialAnchor = [&]() {
+		s_wsDialBase = dialOk ? candidateIdx() : -1;
+		s_wsDialAnchor = dialDeg; s_wsDialOff = 0;
+	};
 	if (held && !s_wsWasHeld) {
 		s_wsCandidate = s_wsSelected;
 		if (s_wsCandidate != NONE) vr_ws_announce(s_wsCandidate);
 		VR_Vibrate(turnHand, 20, 0.4f);
+		dialAnchor();
 	}
 	s_wsWasHeld = held;
+	if (held && dialOk) {
+		if (s_wsDialBase < 0 || s_wsDialBase >= (int)carried.size()) dialAnchor();
+		float d = dialDeg - s_wsDialAnchor;            // unwrapped into -180..180
+		if (d > 180.f) d -= 360.f; else if (d < -180.f) d += 360.f;
+		const int n = (int)carried.size();
+		// beyond the current step's border (plus the give) -> the step the wrist is in now, kept on the list
+		if (fabsf(d - s_wsDialOff * dialStep) > 0.5f * dialStep + kWsDialGive) {
+			const int want = (int)floorf(d / dialStep + 0.5f);
+			const int off = std::max(-s_wsDialBase, std::min(n - 1 - s_wsDialBase, want));
+			// past an end of the list: slide the anchor along, so turning back steps back at once
+			if (off != want) s_wsDialAnchor = dialDeg - off * dialStep;
+			if (off != s_wsDialOff) {
+				s_wsDialOff = off;
+				const short wt = carried[s_wsDialBase + off];
+				if (wt != s_wsCandidate) {
+					s_wsCandidate = wt;
+					vr_ws_announce(s_wsCandidate);
+					VR_Vibrate(dialHand, 15, 0.35f);
+				}
+			}
+		}
+	}
 	if (held) {
 		const int step = VR_TakeWeaponSelectStep();
+		if (step != 0) s_wsDialBase = -1;           // the stick moved it: re-anchor the dial next frame
 		if (step != 0 && !carried.empty()) {
 			int idx = (int)(std::find(carried.begin(), carried.end(), s_wsCandidate) - carried.begin());
 			if (idx >= (int)carried.size()) idx = 0;
@@ -1656,7 +1702,9 @@ static void vr_update_holster_grabs(const view_data* view)
 				continue;
 			}
 			if (hs.heldHand < 0) {
-				// Empty-handed: this becomes the primary weapon, in this hand.
+				// Empty-handed: this becomes the primary weapon, in this hand. One of a pair: the dominant
+				// hand draws the primary gun, the other hand the secondary.
+				vr_ready_pair_gun(current_player_index, best, hand != (VR_Settings()->dominantHand ? 0 : 1));
 				VR_SetHolsterGrabRequest(best);
 				VR_SetHeldWeaponHand(hand);
 				VR_Vibrate(hand, 40, 0.6f);
@@ -1946,14 +1994,17 @@ static void render_vr_holstered_weapons(view_data* view)
 				OGL_SetVRWeaponModelTint(1.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f);
 			};
 			if (swinging || (hovered && !setup)) {
-				if (hovered && !swinging) outline(0.75f, 0.95f, 1.f, 1.f, kHoverOutlineWidthM);
+				if (hovered && !swinging && !VR_WeaponSelectModeActive())
+					outline(0.75f, 0.95f, 1.f, 1.f, kHoverOutlineWidthM);
 				OGL_RenderVRWeaponModel(rect, coll, 0, mdl, c[0], c[1], c[2], mR, mU, mF, isStatic, 0, 0.f, -1);
 			} else if (setup) {
 				const bool dragging = (slot == s_setupDragSlot[0] || slot == s_setupDragSlot[1]);
 				if (dragging) outline(1.f, 1.f, 1.f, 1.f, kOutlineWidthM * 1.5f);
 				else          outline(0.55f, 0.85f, 1.f, 0.9f, kOutlineWidthM);
-			} else if (VR_WeaponSelectModeActive() && VR_WeaponSelectHeld()) {
-				outline(0.75f, 0.95f, 1.f, 0.9f, kOutlineWidthM);          // weapon select: where the choice hangs
+			} else if (VR_WeaponSelectModeActive() && (VR_WeaponSelectHeld() || s_holsterNear[slot] > 0.5f)) {
+				// Weapon select: only the chosen set hangs on the body, so it is shown as itself -- solid and
+				// plain, no ghost or outline (Daniel, 2026-10-18) -- while selecting and when looking down.
+				OGL_RenderVRWeaponModel(rect, coll, 0, mdl, c[0], c[1], c[2], mR, mU, mF, isStatic, 0, 0.f, -1);
 			} else if (s_holsterNear[slot] > 0.5f) {
 				outline(0.6f, 0.8f, 1.f, 0.4f, kLookDownOutlineWidthM);    // looking down: faint and thin
 			}
@@ -3902,16 +3953,17 @@ static void render_vr_weapon_select_image(view_data* view)
 	vr_room_dir_to_world(bf, bf.up, bUp);
 	vr_room_dir_to_world(bf, bf.fwd, bFwd);
 
-	// The HUD's own sizes: one scale for every picture, set so M2's rocket launcher is 18 cm across (Daniel,
-	// 2026-10-10) -- a small picture stays small rather than being stretched to the same width.
-	float mPerPx = 0.18f / 160.f;
+	// The HUD's own sizes: one scale for every picture, set so M2's rocket launcher is 9 cm across (Daniel:
+	// 18 cm on 2026-10-10, halved 2026-10-18) -- a small picture stays small rather than being stretched.
+	const float kWsRefWidthM = 0.09f;
+	float mPerPx = kWsRefWidthM / 160.f;
 	{
 		const shape_descriptor ref = vr_ws_hud_shape(_weapon_missile_launcher);
 		bitmap_definition* rb = nullptr; void* rs = nullptr;
 		if (ref != UNONE)
 			extended_get_shape_bitmap_and_shading_table(GET_DESCRIPTOR_COLLECTION(ref), GET_DESCRIPTOR_SHAPE(ref),
 			                                            &rb, &rs, _shading_normal);
-		if (rb && rb->width > 8) mPerPx = 0.18f / float(rb->width);
+		if (rb && rb->width > 8) mPerPx = kWsRefWidthM / float(rb->width);
 	}
 	const float W  = bf.W;
 	const float hw = 0.5f * float(bmp->width)  * mPerPx * W;
@@ -4007,6 +4059,8 @@ static bool vr_hand_pose_on_mag(float W, int hand, const float cp[3], const floa
 	return true;
 }
 
+static const bool kVRSupportDiag = true;   // TEMP: VRSUPPORT log lines (see vr_hand_pose_on_gun)
+
 // Steadying: where the support hand took hold of the gun, kept in the gun's own frame.
 static bool  s_steadyValid[2] = { false, false };
 static float s_steadyP[2][3], s_steadyR[2][3], s_steadyU[2][3], s_steadyF[2][3];   // in gun axes
@@ -4015,10 +4069,56 @@ static bool vr_hand_pose_on_gun(int hand, const float cp[3], const float cr[3], 
                                 float p[3], float r[3], float u[3], float f[3])
 {
 	const int gun = VR_GetHeldWeaponHand();
-	const bool on = gun >= 0 && gun == 1 - hand && VR_IsTwoHandedActive() && s_vrWeaponPose[gun].valid &&
+	// DIAGNOSTIC (2026-10-18, placing the pistol support hand): while this hand's grip is closed beside the gun,
+	// log the CONTROLLER (not the snapped fist) in the gun's model-local frame -- position in metres and the
+	// hand's right/up/forward axes -- 4x a second, so Daniel can hold a natural two-handed pose and pause.
+	if (kVRSupportDiag && gun >= 0 && gun == 1 - hand && s_vrWeaponPose[gun].valid) {
+		float grip = 0.f;
+		VR_GetRawHandInput(hand, nullptr, nullptr, nullptr, &grip, nullptr);
+		static uint64_t s_lastLog = 0;
+		const uint64_t now = machine_tick_count();
+		if (grip > 0.5f && now - s_lastLog >= 250) {
+			s_lastLog = now;
+			const vr_weapon_pose& g = s_vrWeaponPose[gun];
+			const float W = (float)VR_Settings()->worldScaleWUM;
+			auto loc = [&](const float v[3], float o[3], float s) {
+				o[0] = (v[0]*g.right[0] + v[1]*g.right[1] + v[2]*g.right[2]) / s;
+				o[1] = (v[0]*g.up[0]    + v[1]*g.up[1]    + v[2]*g.up[2])    / s;
+				o[2] = (v[0]*g.fwd[0]   + v[1]*g.fwd[1]   + v[2]*g.fwd[2])   / s;
+			};
+			const float d[3] = { cp[0]-g.anchor[0], cp[1]-g.anchor[1], cp[2]-g.anchor[2] };
+			float lp[3], lr[3], lu[3], lf[3];
+			loc(d, lp, W); loc(cr, lr, 1.f); loc(cu, lu, 1.f); loc(cf, lf, 1.f);
+			logWarning("VRSUPPORT weapon=%d gunHand=%d pos=(%.4f %.4f %.4f) r=(%.3f %.3f %.3f) u=(%.3f %.3f %.3f) f=(%.3f %.3f %.3f)",
+			           g.weapon_type, gun, lp[0], lp[1], lp[2], lr[0], lr[1], lr[2], lu[0], lu[1], lu[2], lf[0], lf[1], lf[2]);
+		}
+	}
+	const bool on = gun >= 0 && gun == 1 - hand && VR_IsSupportGripActive() && s_vrWeaponPose[gun].valid &&
 	                vr_get_offhand_weapon(current_player_index) == NONE && VR_GetHandMagazine(hand) == NONE;
 	if (!on) { s_steadyValid[hand] = false; return false; }
 	const vr_weapon_pose& g = s_vrWeaponPose[gun];
+	if (VR_IsWeaponTwoHandedDisabled(g.weapon_type)) {
+		// A pistol held two-handed: the support hand SNAPS under the grip -- to the <vr_foregrip> point,
+		// facing the way the gun does, turned by the foregrip's pitch / yaw / roll (yaw and roll mirror for
+		// a left-handed gun hand) -- and rides the gun, which the primary hand alone aims.
+		// The foregrip is authored for a RIGHT gun hand; a left gun hand gets its mirror image (x, yaw and roll
+		// negated) -- the gun's axes are the real ones, only its model is drawn mirrored.
+		const vr_attach_point* fg = VR_GetForegripOrDefault(g.weapon_type);
+		const float mir = (gun == 0) ? -1.f : 1.f;   // hand 0 = left
+		vr_weapon_local_to_world(g, (float)VR_Settings()->worldScaleWUM, fg->x * mir, fg->y, fg->z, p);
+		const float d2r = 0.01745329f;
+		const float cp = cosf(fg->pitch * d2r), sp = sinf(fg->pitch * d2r);
+		const float cy = cosf(fg->yaw * mir * d2r), sy = sinf(fg->yaw * mir * d2r);
+		const float cr = cosf(fg->roll * mir * d2r), sr = sinf(fg->roll * mir * d2r);
+		float r1[3], u1[3], f1[3], r2[3], u2[3], f2[3];
+		for (int k = 0; k < 3; ++k) {
+			// pitch about right (muzzle up = +), then yaw about the new up, then roll about the new forward
+			u1[k] = g.up[k]*cp - g.fwd[k]*sp;   f1[k] = g.fwd[k]*cp + g.up[k]*sp;   r1[k] = g.right[k];
+			r2[k] = r1[k]*cy - f1[k]*sy;        f2[k] = f1[k]*cy + r1[k]*sy;        u2[k] = u1[k];
+			r[k]  = r2[k]*cr + u2[k]*sr;        u[k]  = u2[k]*cr - r2[k]*sr;        f[k]  = f2[k];
+		}
+		return true;
+	}
 	auto toGun = [&](const float v[3], float out[3]) {
 		out[0] = v[0]*g.right[0] + v[1]*g.right[1] + v[2]*g.right[2];
 		out[1] = v[0]*g.up[0]    + v[1]*g.up[1]    + v[2]*g.up[2];
@@ -4122,6 +4222,78 @@ static void vr_hand_draw_pose(const vr_body_frame& bf, int hand, float pos[3], f
 		}
 	}
 	for (int k = 0; k < 3; ++k) { pin.outP[k] = pos[k]; pin.outR[k] = wr[k]; pin.outU[k] = wu[k]; pin.outF[k] = wf[k]; }
+}
+
+// The wrist HUD sits on the hand MODEL, which is not always at the controller: a fist pinned to a magazine
+// or to the gun it steadies (vr_hand_draw_pose), or a gun turned by the steadying hand. Each frame, tell
+// the wrist HUD how the drawn hand is moved from the controller, in stage space.
+static void vr_publish_wrist_anchors(view_data* view)
+{
+	vr_body_frame bf;
+	float hp[3];
+	const bool ok = VR_WristHudActive() && vr_get_body_frame(view, bf) && VR_GetHeadPosStage(hp);
+	// A gun's place in its hand, learned while it is held one-handed (per hand, per weapon).
+	static short s_relWeapon[2] = { NONE, NONE };
+	static float s_relP[2][3], s_relA[2][9];   // gun anchor and axes (r,u,f columns) in controller axes
+	const float c = ok ? (float)bf.cyw : 1.f, sn = ok ? (float)bf.syw : 0.f;
+	auto toStageDir = [&](const float w[3], float s[3]) {
+		const float zx = w[0]*c + w[1]*sn, zy = -w[0]*sn + w[1]*c;
+		s[0] = -zx; s[1] = w[2]; s[2] = -zy;
+	};
+	auto toStagePos = [&](const float w[3], float s[3]) {
+		const float d[3] = { (w[0]-bf.origin[0]) / bf.W, (w[1]-bf.origin[1]) / bf.W, (w[2]-bf.origin[2]) / bf.W };
+		toStageDir(d, s);
+		for (int k = 0; k < 3; ++k) s[k] += hp[k];
+	};
+	for (int hand = 0; hand < 2; ++hand) {
+		float pos[3], wr[3], wu[3], wf[3];
+		if (!ok || !vr_hand_world_pose(bf, hand, pos, wr, wu, wf)) { VR_SetWristAnchor(hand, nullptr, nullptr, nullptr); continue; }
+		const float* C[3] = { wr, wu, wf };
+		float ep[3], er[3], eu[3], ef[3];
+		bool moved = false;
+		const vr_weapon_pose& g = s_vrWeaponPose[hand];
+		if (g.valid && g.weapon_type != NONE) {
+			const float* G[3] = { g.right, g.up, g.fwd };
+			const bool steadied = VR_IsTwoHandedActive() && !s_vrHandDrewFist[hand];
+			if (!steadied || s_relWeapon[hand] != g.weapon_type) {
+				if (steadied) { VR_SetWristAnchor(hand, nullptr, nullptr, nullptr); continue; }
+				// one-handed: learn where the gun sits in the hand; the hand is the controller
+				const float d[3] = { g.anchor[0]-pos[0], g.anchor[1]-pos[1], g.anchor[2]-pos[2] };
+				for (int i = 0; i < 3; ++i) {
+					s_relP[hand][i] = d[0]*C[i][0] + d[1]*C[i][1] + d[2]*C[i][2];
+					for (int j = 0; j < 3; ++j)
+						s_relA[hand][j*3 + i] = G[j][0]*C[i][0] + G[j][1]*C[i][1] + G[j][2]*C[i][2];
+				}
+				s_relWeapon[hand] = g.weapon_type;
+			} else {
+				// steadied: the hand is wherever the gun puts it -- E = G A^T, ep = anchor - E relP
+				float* E[3] = { er, eu, ef };
+				for (int i = 0; i < 3; ++i)
+					for (int k = 0; k < 3; ++k)
+						E[i][k] = G[0][k]*s_relA[hand][0*3 + i] + G[1][k]*s_relA[hand][1*3 + i] + G[2][k]*s_relA[hand][2*3 + i];
+				for (int k = 0; k < 3; ++k)
+					ep[k] = g.anchor[k] - (E[0][k]*s_relP[hand][0] + E[1][k]*s_relP[hand][1] + E[2][k]*s_relP[hand][2]);
+				moved = true;
+			}
+		} else if (VR_PhysicalWeaponsActive()) {
+			// a fist: where vr_hand_draw_pose drew it (cached for this frame)
+			for (int k = 0; k < 3; ++k) { ep[k] = pos[k]; er[k] = wr[k]; eu[k] = wu[k]; ef[k] = wf[k]; }
+			vr_hand_draw_pose(bf, hand, ep, er, eu, ef);
+			moved = true;
+		}
+		if (!moved) { VR_SetWristAnchor(hand, nullptr, nullptr, nullptr); continue; }
+		// R = Es Cs^T in stage space
+		float Cs[3][3], Es[3][3];
+		const float* Ew[3] = { er, eu, ef };
+		for (int i = 0; i < 3; ++i) { toStageDir(C[i], Cs[i]); toStageDir(Ew[i], Es[i]); }
+		float R[9];
+		for (int col = 0; col < 3; ++col)
+			for (int row = 0; row < 3; ++row)
+				R[col*3 + row] = Es[0][row]*Cs[0][col] + Es[1][row]*Cs[1][col] + Es[2][row]*Cs[2][col];
+		float from[3], to[3];
+		toStagePos(pos, from); toStagePos(ep, to);
+		VR_SetWristAnchor(hand, R, from, to);
+	}
 }
 
 static void render_vr_hand_visuals(view_data* view)
@@ -5279,6 +5451,7 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 	const short vrOffhandWeapon = VR_PhysicalWeaponsActive() ? vr_get_offhand_weapon(current_player_index)
 	                                                         : (short)NONE;
 	VR_SetTwoHandedDisabled(VR_IsWeaponTwoHandedDisabled(weap_type) || vrOffhandWeapon != NONE);
+	VR_SetSupportGripOnly(VR_IsWeaponTwoHandedDisabled(weap_type) && vrOffhandWeapon == NONE);
 	// Per-weapon two-handed angle offset (MML <two_handed_offset>): rotates BOTH the weapon model and
 	// the firing aim while the two-handed grip is engaged, for grips that don't lie along the barrel
 	// (pistol points up; the flamethrower's side handle swings the aim back onto the barrel). Pushed
@@ -6277,6 +6450,7 @@ void render_view(
 						if (eye == 0) { ++s_vrFrameNo; vr_update_torso();vr_update_attach_tuner(); vr_update_magwell_tuner(); vr_update_wrist_tuner(); vr_update_holster_grabs(view); vr_update_magazine_seating(view); vr_update_spin_reload(); }
 						render_vr_holstered_weapons(view);
 						render_vr_hand_visuals(view);   // fists, pouch ammo, mag in hand, magwell ring
+						vr_publish_wrist_anchors(view);  // the wrist HUD rides the drawn hands
 						render_vr_attach_gizmos(view);   // physical-weapon attach-point debug overlay
 						render_vr_magwell_tuner(view);   // magwell tuning mode overlay
 

@@ -1061,6 +1061,7 @@ namespace {
 	// never reaches its own binding. Equal to the raw buttons whenever the mode is off.
 	bool        s_effX = false, s_effA = false;
 	bool        s_wsSelecting = false, s_wsCommit = false;
+	int         s_wsHand = 0;                  // the hand holding the select button (0 = left: X; 1 = right: A)
 	int         s_wsStep = 0, s_wsStickDir = 0;
 	bool        s_advancePrev = false;   // edge latch for cutscene-skip key injection
 	bool        s_menuBtn = false, s_menuPrev = false;   // menu button + edge latch
@@ -1176,6 +1177,7 @@ namespace {
 		const bool selectIsA = s_settings.buttonAction[VR_BTN_X] == VR_ACT_ACTION_USE &&
 		                       s_settings.buttonAction[VR_BTN_A] != VR_ACT_ACTION_USE;
 		const bool held = selectIsA ? s_action : s_xBtn;
+		s_wsHand = selectIsA ? 1 : 0;
 		if (selectIsA) s_effA = false; else s_effX = false;   // it is the select button now, nothing else
 		if (held && !s_wsSelecting) { s_wsSelecting = true; s_wsStep = 0; s_wsStickDir = 0; }
 		if (s_wsSelecting) {
@@ -2026,6 +2028,17 @@ extern "C" bool VR_SecondaryPunchRecent(void)
 extern "C" bool VR_WeaponSelectHeld(void)      { return s_wsSelecting; }
 extern "C" int  VR_TakeWeaponSelectStep(void)  { const int n = s_wsStep; s_wsStep = 0; return n; }
 extern "C" bool VR_TakeWeaponSelectCommit(void){ const bool c = s_wsCommit; s_wsCommit = false; return c; }
+// Weapon select dial: the twist of the select hand's wrist, in degrees -- 0 with the controller upright,
+// + turning clockwise as the player sees it (the top toward 3 o'clock), from the aim pose's right and up
+// against stage up.
+extern "C" bool VR_GetWeaponSelectRoll(int* hand, float* deg)
+{
+	if (!s_wsSelecting || !s_aimValid[s_wsHand]) return false;
+	float m[16]; mat_from_pose(m, s_aimStage[s_wsHand]);
+	*hand = s_wsHand;
+	*deg = std::atan2(-m[1], m[5]) * (180.0f / 3.14159265358979f);
+	return true;
+}
 extern "C" bool VR_GetAction(void)             { return s_action; }
 extern "C" bool VR_GetAdvance(void)            { return s_action || s_xBtn; }   // A or X
 extern "C" bool VR_GetBack(void)               { return s_yBtn || s_bBtn; }     // Y or B
@@ -2564,7 +2577,7 @@ namespace {
 	// Sizes (metres) and placement, tunable.
 	constexpr float kWristBack     = 0.07f;   // grip -> middle of the wrist, along the controller's back axis
 	constexpr float kWristSkin     = 0.027f;  // middle of the wrist -> its surface (the emitter)
-	constexpr float kWristMinAlpha = 0.25f;   // facing away
+	constexpr float kWristMinAlpha = 0.0f;    // facing away: gone (Daniel, 2026-10-17)
 	constexpr float kWristReach = 0.15f;      // tuning: grab range from the controller nose to a panel's edge
 	// Default placement: Daniel's grab-tuned values (2026-10-17), in the mirrored wrist frame
 	// {x out, y thumb, z forearm, rotation quaternion, width}. The weapon panel's width is derived from
@@ -2734,6 +2747,11 @@ namespace {
 	// left -X, right +X); T = the thumb side, the "inner side" that turns toward you when you look at a
 	// watch with your elbow out; Z = up the forearm.
 	struct WristFrame { float P[3], O[3], T[3], Z[3]; float out; };
+	// Where the hand MODEL is relative to the controller (VR_SetWristAnchor): a fist pinned to a magazine
+	// or a gun's grip, or a gun turned by the steadying hand. Stage space: x -> R (x - from) + to.
+	bool  s_wristAnchorOn[2] = { false, false };
+	float s_wristAnchorR[2][9], s_wristAnchorFrom[2][3], s_wristAnchorTo[2][3];
+
 	bool wristFrame(int hand, WristFrame& w) {
 		if (hand < 0 || hand > 1 || !s_handValid[hand]) return false;
 		float m[16]; mat_from_pose(m, s_handStage[hand]);
@@ -2744,6 +2762,18 @@ namespace {
 			w.O[k] = m[k] * w.out;
 			w.T[k] = m[4 + k];
 			w.P[k] = p[k] + w.Z[k] * kWristBack;
+		}
+		if (s_wristAnchorOn[hand]) {   // ride the drawn hand, not the controller
+			const float* R = s_wristAnchorR[hand];   // column-major
+			auto rot = [&](const float v[3], float o[3]) {
+				for (int k = 0; k < 3; ++k) o[k] = R[k]*v[0] + R[3+k]*v[1] + R[6+k]*v[2];
+			};
+			float d[3] = { w.P[0]-s_wristAnchorFrom[hand][0], w.P[1]-s_wristAnchorFrom[hand][1], w.P[2]-s_wristAnchorFrom[hand][2] };
+			float o[3];
+			rot(d, o);  for (int k = 0; k < 3; ++k) w.P[k] = s_wristAnchorTo[hand][k] + o[k];
+			rot(w.Z, o); for (int k = 0; k < 3; ++k) w.Z[k] = o[k];
+			rot(w.O, o); for (int k = 0; k < 3; ++k) w.O[k] = o[k];
+			rot(w.T, o); for (int k = 0; k < 3; ++k) w.T[k] = o[k];
 		}
 		return true;
 	}
@@ -3010,6 +3040,15 @@ namespace {
 	}
 }
 
+extern "C" void VR_SetWristAnchor(int hand, const float R[9], const float from[3], const float to[3])
+{
+	if (hand < 0 || hand > 1) return;
+	if (!R) { s_wristAnchorOn[hand] = false; return; }
+	for (int k = 0; k < 9; ++k) s_wristAnchorR[hand][k] = R[k];
+	for (int k = 0; k < 3; ++k) { s_wristAnchorFrom[hand][k] = from[k]; s_wristAnchorTo[hand][k] = to[k]; }
+	s_wristAnchorOn[hand] = true;
+}
+
 extern "C" void VR_SetWristTuneLegacy(int which, float along, float out, float side, float tilt, float roll, float width)
 {
 	ensureWristTune();
@@ -3153,15 +3192,26 @@ extern "C" void VR_PresentWristHud(const float stageToClip[16])
 		const float facing = wristFacingAlpha(C, n);
 
 		if (show && isMap) {
-			// Only the map is projected: the light first, so it goes under it. The emitter sits on the back
-			// of the wrist, leaning a little toward the thumb the way a hand sits on a controller.
+			// Only the map is projected: the light first, so it goes under it. The emitter sits a couple of
+			// centimetres short of the map's bottom edge, on the way back to the wrist (on the wrist itself it
+			// was buried in the fist).
+			float E0[3], B[3], d[3];
+			for (int k = 0; k < 3; ++k) {
+				E0[k] = w.P[k] + (w.O[k] * 0.94f + w.T[k] * 0.34f) * kWristSkin;
+				B[k] = C[k] - u[k] * hh;
+				d[k] = E0[k] - B[k];
+			}
+			const float dl = std::sqrt(v3dot(d, d));
+			const float kEmitterGap = 0.02f;
 			float E[3];
-			for (int k = 0; k < 3; ++k) E[k] = w.P[k] + (w.O[k] * 0.94f + w.T[k] * 0.34f) * kWristSkin;
-			const float alpha = 0.5f + 0.5f * facing;
-			drawWristBeam(vp, E, cs[0], cs[1], cs[2], cs[3], alpha);
-			const float full[4] = { 0.f, 0.f, 1.f, 1.f };   // lines on clear air
-			drawWristPanel(vp, C, r, u, n, hw, hh, full, s_mapTex, true, alpha, cs);
-		} else if (show) {
+			for (int k = 0; k < 3; ++k) E[k] = dl > kEmitterGap ? B[k] + d[k] * (kEmitterGap / dl) : E0[k];
+			const float alpha = facing;
+			if (alpha > 0.005f) {
+				drawWristBeam(vp, E, cs[0], cs[1], cs[2], cs[3], alpha);
+				const float full[4] = { 0.f, 0.f, 1.f, 1.f };   // lines on clear air
+				drawWristPanel(vp, C, r, u, n, hw, hh, full, s_mapTex, true, alpha, cs);
+			}
+		} else if (show && facing > 0.005f) {
 			drawWristPanel(vp, C, r, u, n, hw, hh, s_wristUV[region], s_hudTex, false, facing, cs);
 		}
 
@@ -3424,6 +3474,17 @@ extern "C" bool VR_GetAimOrientStage(int hand, float right3[3], float up3[3])
 
 extern "C" void VR_SetIsDualWield(bool dual) { s_isDualWield = dual; }
 extern "C" void VR_SetTwoHandedDisabled(bool disabled) { s_twoHandedDisabled = disabled; }
+// A weapon that may not be AIMED two-handed (pistols) can still be HELD two-handed: the support hand
+// takes the grip and is drawn on the gun, while the aim stays the primary hand's.
+static bool s_supportGripOnly = false;
+extern "C" void VR_SetSupportGripOnly(bool on) { s_supportGripOnly = on; }
+extern "C" bool VR_IsSupportGripActive()
+{
+	if (s_isDualWield || !s_twoHandedLatched) return false;
+	if (s_twoHandedDisabled && !s_supportGripOnly) return false;
+	const int domHand = s_settings.dominantHand ? 0 : 1;
+	return s_aimValid[domHand] && s_aimValid[1 - domHand];
+}
 extern "C" void VR_SetTwoHandedOffset(float pitch_deg, float yaw_deg) { s_twoHandedPitchDeg = pitch_deg; s_twoHandedYawDeg = yaw_deg; }
 extern "C" void VR_SetOffHandHasWeapon(bool has) { s_offHandHasWeapon = has; }
 extern "C" bool VR_GetRawHandInput(int hand, float* stickX, float* stickY,
@@ -4382,6 +4443,7 @@ extern "C" bool VR_SecondaryPunchRecent(void)  { return false; }
 extern "C" bool VR_WeaponSelectHeld(void)      { return false; }
 extern "C" int  VR_TakeWeaponSelectStep(void)  { return 0; }
 extern "C" bool VR_TakeWeaponSelectCommit(void){ return false; }
+extern "C" bool VR_GetWeaponSelectRoll(int*, float*) { return false; }
 extern "C" bool VR_GetAction(void)             { return false; }
 extern "C" bool VR_GetAdvance(void)            { return false; }
 extern "C" bool VR_GetBack(void)               { return false; }
@@ -4394,6 +4456,7 @@ extern "C" bool VR_WristHudActive(void)          { return false; }
 extern "C" void VR_ClearWristRegions(void)       {}
 extern "C" void VR_SetWristRegion(int, float, float, float, float, float, float) {}
 extern "C" void VR_PresentWristHud(const float*) {}
+extern "C" void VR_SetWristAnchor(int, const float*, const float*, const float*) {}
 extern "C" void VR_GetWristTune(int, vr_wrist_tune_t* t)        { if (t) *t = vr_wrist_tune_t{}; }
 extern "C" void VR_GetWristTuneDefault(int, vr_wrist_tune_t* t) { if (t) *t = vr_wrist_tune_t{}; }
 extern "C" void VR_SetWristTune(int, const vr_wrist_tune_t*)    {}
@@ -4432,6 +4495,8 @@ extern "C" bool VR_GetAimPoseStage(int, float*, float*) { return false; }
 extern "C" bool VR_GetAimOrientStage(int, float*, float*) { return false; }
 extern "C" void VR_SetIsDualWield(bool) {}
 extern "C" void VR_SetTwoHandedDisabled(bool) {}
+extern "C" void VR_SetSupportGripOnly(bool) {}
+extern "C" bool VR_IsSupportGripActive() { return false; }
 extern "C" void VR_SetTwoHandedOffset(float, float) {}
 extern "C" void VR_SetSpriteViewOrigin(const world_point3d*) {}
 extern "C" bool VR_GetSpriteViewOrigin(world_point3d*) { return false; }

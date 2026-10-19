@@ -1467,10 +1467,8 @@ bool vr_reseat_loose_magazine(short player_index, int hand)
 			trigger->rounds_loaded = MIN(rounds, td->rounds_per_magazine);
 		}
 		VR_SetMagState(w, VR_MAG_IN, well, copy);
-		// Only a magazine that DROPPED on release snaps back up when the button is let go; one that never
-		// moved (no drop_on_release) makes no sound here.
-		const vr_attach_point* mwell = well ? VR_GetMagwell2OrDefault(w) : VR_GetMagwellOrDefault(w);
-		if (!reseated && mwell->drop_on_release) VR_PlayMagSound(w, well, VR_MAG_SOUND_INSERT);
+		// Silent: letting go of the release is not a reload (Daniel, 2026-10-17 -- M1's rifle and the fusion
+		// pistol drop on release and used to play the insert sound here).
 		reseated = true;
 	}
 	if (reseated)
@@ -1485,6 +1483,11 @@ bool vr_reseat_loose_magazine(short player_index, int hand)
    the engine always puts away trigger 1. When it is the PRIMARY hand (trigger 0) that lets go, the gun that
    stays up is physically the other one -- so the two trade trigger slots first, rounds, state and magazine
    with them. Each gun then keeps its own ammunition however you put them down and pick them up. */
+// Which physical gun of a pair sits in trigger 0: false = the first ("primary") gun, true = the second.
+// Every swap of the two guns' contents flips it, so each gun keeps its identity however they are passed
+// between hands and holsters.
+static bool s_vr_pair_flipped[NUMBER_OF_WEAPONS] = {};
+
 void vr_swap_pair_triggers(short player_index)
 {
 	struct player_weapon_data *player_weapons = get_player_weapon_data(player_index);
@@ -1495,9 +1498,36 @@ void vr_swap_pair_triggers(short player_index)
 	struct trigger_data t = weapon->triggers[_primary_weapon];
 	weapon->triggers[_primary_weapon] = weapon->triggers[_secondary_weapon];
 	weapon->triggers[_secondary_weapon] = t;
+	s_vr_pair_flipped[w] = !s_vr_pair_flipped[w];
 	VR_SwapMagCopies(w);
 	for (int h = 0; h < 2; ++h)
 		if (s_vr_loosened_weapon[h] == w) s_vr_loosened_copy[h] = short(1 - s_vr_loosened_copy[h]);
+	update_player_ammo_count(player_index);
+	mark_player_inventory_as_dirty(player_index, NONE);
+}
+
+/* VR physical weapons: an empty hand is about to draw one gun of a pair (carrying two). The dominant hand
+   always gets the primary gun, the other hand the secondary -- so putting one down and drawing "the other"
+   with the other hand really is the other one (2026-10-17: reloading both of a pair reloaded one gun
+   twice, as any draw came up with whichever gun was in trigger 0). The drawn gun is trigger 0; if the
+   wrong one is there, the two trade contents (rounds and magazines, not trigger state: both are put
+   away, and one may still be lowering). */
+void vr_ready_pair_gun(short player_index, short weapon_type, bool secondary)
+{
+	if (!weapon_is_twofisted(weapon_type)) return;
+	struct weapon_definition *definition = get_weapon_definition(weapon_type);
+	struct player_data *player = get_player_data(player_index);
+	if (!definition || player->items[definition->item_type] <= 1) return;   // only one: nothing to choose
+	if (s_vr_pair_flipped[weapon_type] == secondary) return;
+	struct player_weapon_data *player_weapons = get_player_weapon_data(player_index);
+	struct weapon_data *weapon = &player_weapons->weapons[weapon_type];
+	const short r = weapon->triggers[_primary_weapon].rounds_loaded;
+	weapon->triggers[_primary_weapon].rounds_loaded = weapon->triggers[_secondary_weapon].rounds_loaded;
+	weapon->triggers[_secondary_weapon].rounds_loaded = r;
+	s_vr_pair_flipped[weapon_type] = secondary;
+	VR_SwapMagCopies(weapon_type);
+	for (int h = 0; h < 2; ++h)
+		if (s_vr_loosened_weapon[h] == weapon_type) s_vr_loosened_copy[h] = short(1 - s_vr_loosened_copy[h]);
 	update_player_ammo_count(player_index);
 	mark_player_inventory_as_dirty(player_index, NONE);
 }

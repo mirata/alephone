@@ -69,6 +69,7 @@ extern "C" void VR_SetMapActive(bool, bool)    {}
 extern "C" bool VR_WristHudActive(void)        { return false; }
 extern "C" void VR_ClearWristRegions(void)     {}
 extern "C" void VR_SetWristRegion(int, float, float, float, float, float, float) {}
+extern "C" void VR_SetWristAnchor(int, const float*, const float*, const float*) {}
 extern "C" void VR_PresentWristHud(const float*) {}
 extern "C" void VR_GetWristTune(int, vr_wrist_tune_t* t)        { if (t) *t = vr_wrist_tune_t{}; }
 extern "C" void VR_GetWristTuneDefault(int, vr_wrist_tune_t* t) { if (t) *t = vr_wrist_tune_t{}; }
@@ -110,6 +111,8 @@ extern "C" bool VR_GetAimPoseStage(int, float*, float*) { return false; }
 extern "C" bool VR_GetAimOrientStage(int, float*, float*) { return false; }
 extern "C" void VR_SetIsDualWield(bool) {}
 extern "C" void VR_SetTwoHandedDisabled(bool) {}
+extern "C" void VR_SetSupportGripOnly(bool) {}
+extern "C" bool VR_IsSupportGripActive() { return false; }
 extern "C" void VR_SetTwoHandedOffset(float, float) {}
 extern "C" void VR_SetSpriteViewOrigin(const struct world_point3d*) {}
 extern "C" bool VR_GetSpriteViewOrigin(struct world_point3d*) { return false; }
