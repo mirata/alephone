@@ -99,7 +99,7 @@ bool OGL_RenderVRWeaponQuad(rectangle_definition& RR, float verts[4][3], bool wo
 // VR: a HUD/interface shape (e.g. a weapon panel picture) on a world-space quad, set up exactly the way the
 // HUD draws it (OGL_Txtr_HUD, shadeless, U across) so it keeps the HUD's orientation and proportions.
 // verts: TL, TR, BR, BL in world units. Always drawn on top.
-bool OGL_RenderVRHudShapeQuad(shape_descriptor shape, float verts[4][3]);
+bool OGL_RenderVRHudShapeQuad(shape_descriptor shape, float verts[4][3], float alpha = 1.0f);
 
 // VR: render a 3D model attached to the controller in world space.
 // wrx/wup/wfwd are the controller's right/up/forward unit vectors in Marathon world space.

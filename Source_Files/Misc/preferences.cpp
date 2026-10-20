@@ -1215,23 +1215,28 @@ static const char *vr_height_adjust_labels[] = { "-20 cm", "-10 cm", "Default", 
 static const float vr_height_adjust_values[] = { -0.20f, -0.10f, 0.0f, 0.10f, 0.20f };
 
 
-// Controller button remapping. The label at index N is the action whose VR_ACT_* value == N, so a
-// w_select's selection index IS the stored action value (no lookup needed). Order MUST match the
-// VR_ACT_* enum in vr_openxr.h.
+// Controller button remapping. The menu lists the actions a player can bind, in this order; vr_action_menu
+// gives each entry's VR_ACT_* value (what is persisted). VR weapon handling fixes the face buttons (wheel and
+// magazine releases, around wherever Use is -- vr_openxr.h); the dialog says which. "2D Offset Test" (VR_ACT_DIAG2D) is deliberately NOT offered:
+// it arms a deliberate render-glitch repro, which is no use to a player -- the enum value and its shell.cpp
+// handler are untouched, so add it to the lists to bring it back. Screenshot is the promo feature (inert).
 static const char *vr_action_labels[] = {
 	"None", "Primary Fire", "Secondary Fire", "Action / Use",
 	"Next Weapon", "Prev Weapon", "Run", "Toggle Map", "Recenter View",
-	// Index 11 = VR_ACT_SCREENSHOT (promo feature currently inert -- kept for label/enum alignment so
-	// index 12 = VR_ACT_CONSOLE lands correctly; a null-terminated w_select list can't have gaps).
-	// "2D Offset Test" (VR_ACT_DIAG2D) is deliberately NOT offered: it arms a deliberate render-glitch
-	// repro, which is no use to a player. It is the last action, so ending the list here makes it
-	// unselectable without shifting any index -- the enum value and its shell.cpp handler are untouched,
-	// so re-add the label to bring it back.
-	"Prev Item", "Next Item", "Screenshot", "Console",
-	// VR_ACT_DIAG2D has to be NAMED rather than skipped now that a real action follows it -- a
-	// null-terminated w_select list cannot have holes, and the enum is persisted by index.
-	"(2D Offset Test)", "Eject Magazine", NULL
+	"Prev Item", "Next Item", "Screenshot", "Console", NULL
 };
+static const int vr_action_menu[] = {
+	VR_ACT_NONE, VR_ACT_PRIMARY_FIRE, VR_ACT_SECONDARY_FIRE, VR_ACT_ACTION_USE,
+	VR_ACT_NEXT_WEAPON, VR_ACT_PREV_WEAPON, VR_ACT_RUN, VR_ACT_TOGGLE_MAP, VR_ACT_RECENTER,
+	VR_ACT_INVENTORY_PREV, VR_ACT_INVENTORY_NEXT, VR_ACT_SCREENSHOT, VR_ACT_CONSOLE
+};
+// The menu entry showing `action` (the first entry -- None -- for anything not offered).
+static int vr_action_menu_index(const int* menu, int count, int action)
+{
+	for (int m = 0; m < count; ++m) if (menu[m] == action) return m;
+	return 0;
+}
+#define VR_MENU_COUNT(a) (int)(sizeof(a) / sizeof((a)[0]))
 // The six bindable buttons, in VR_BTN_* order. The menu label per button.
 static const char *vr_button_labels[] = {
 	"A Button", "B Button", "X Button", "Y Button", "Move-Stick Click", "Turn-Stick Click"
@@ -1847,20 +1852,87 @@ static void vr_controls_dialog(void *arg)
 	table->add_row(new w_spacer(), true);
 	table->dual_add_row(new w_static_text("Button Mapping"), d);
 
-	w_select *btn_w[VR_BTN_COUNT];
+	// The bindings being edited (copied back on ACCEPT).
+	int pend[VR_BTN_COUNT];
+	for (int i = 0; i < VR_BTN_COUNT; ++i) pend[i] = vr->buttonAction[i];
+	w_select *btn_w[VR_BTN_COUNT] = {};
+	const bool weaponFaces = vr->experimentalWeapons != 0;
+	static const char* btnName[] = { "A", "B", "X", "Y" };
+	auto opposite = [](int b) {
+		return b == VR_BTN_A ? VR_BTN_X : b == VR_BTN_X ? VR_BTN_A : b == VR_BTN_B ? VR_BTN_Y : VR_BTN_B;
+	};
+	auto menuOf = [](int action) { return vr_action_menu_index(vr_action_menu, VR_MENU_COUNT(vr_action_menu), action); };
+	auto actionOf = [](size_t m) {
+		return m < (size_t)VR_MENU_COUNT(vr_action_menu) ? vr_action_menu[m] : (int)VR_ACT_NONE;
+	};
+	// With VR weapon handling on, the face buttons are fixed around Action / Use (vr_openxr.h): the menu asks
+	// only which one is Use, shows the rest, and -- without weapon select, where the button opposite Use is
+	// free -- lets that one be bound. Its normal bindings are kept for when the mode is off.
+	int useBtn = VR_BTN_A, wheelBtn = VR_BTN_X, ejectBtn[2] = { VR_BTN_Y, VR_BTN_B };
+	w_select* use_w = nullptr;
+	w_select* free_w = nullptr;
+	w_static_text* free_label = nullptr;
+	w_static_text* layout_text = nullptr;
+	char layoutLine[160] = "", freeName[32] = "";
+	auto describe = [&]() {
+		const bool lowerRow = (useBtn == VR_BTN_A || useBtn == VR_BTN_X);
+		wheelBtn = opposite(useBtn);
+		ejectBtn[0] = lowerRow ? VR_BTN_Y : VR_BTN_X;
+		ejectBtn[1] = lowerRow ? VR_BTN_B : VR_BTN_A;
+		if (vr->weaponSelectMode)
+			snprintf(layoutLine, sizeof(layoutLine), "Weapon Wheel: %s.  Magazine release: %s (left), %s (right).",
+			         btnName[wheelBtn], btnName[ejectBtn[0]], btnName[ejectBtn[1]]);
+		else
+			snprintf(layoutLine, sizeof(layoutLine), "Magazine release: %s (left), %s (right).",
+			         btnName[ejectBtn[0]], btnName[ejectBtn[1]]);
+		snprintf(freeName, sizeof(freeName), "%s Button", btnName[wheelBtn]);
+	};
+	if (weaponFaces) {
+		int e[2];
+		VR_WeaponButtonLayout(&useBtn, &wheelBtn, e);
+		pend[useBtn] = VR_ACT_ACTION_USE;   // (no face button on Use: the layout puts it on A -- say so)
+		describe();
+		static const char* useLabels[] = { "A", "B", "X", "Y", NULL };   // VR_BTN_* order
+		use_w = new w_select(useBtn, useLabels);
+		table->dual_add(use_w->label("Action / Use Button"), d);
+		table->dual_add(use_w, d);
+		if (!vr->weaponSelectMode) {
+			free_label = new w_static_text(freeName);
+			free_w = new w_select(menuOf(pend[wheelBtn]), vr_action_labels);
+			table->dual_add(free_label, d);
+			table->dual_add(free_w, d);
+			free_w->set_selection_changed_callback([&](w_select* w) { pend[wheelBtn] = actionOf(w->get_selection()); });
+		}
+		use_w->set_selection_changed_callback([&](w_select* w) {
+			const int nu = static_cast<int>(w->get_selection());
+			if (nu == useBtn) return;
+			// Use moves to the chosen button; that button's binding goes where Use was.
+			const int was = pend[nu];
+			pend[nu] = VR_ACT_ACTION_USE;
+			if (pend[useBtn] == VR_ACT_ACTION_USE) pend[useBtn] = was;
+			useBtn = nu;
+			describe();
+			if (layout_text) layout_text->set_text(layoutLine);
+			if (free_label) free_label->set_text(freeName);
+			if (free_w) free_w->set_selection(menuOf(pend[wheelBtn]));
+		});
+	}
 	for (int i = 0; i < VR_BTN_COUNT; ++i) {
-		int cur = vr->buttonAction[i];
-		// Clamp anything outside the OFFERED range (a persisted "2D Offset Test" binding, or garbage)
-		// to None, so the widget can never index past the end of the label list.
-		if (cur < 0 || cur > VR_ACT_CONSOLE) cur = VR_ACT_NONE;
-		btn_w[i] = new w_select(cur, vr_action_labels);
+		if (weaponFaces && i <= VR_BTN_Y) continue;   // the face buttons are above
+		btn_w[i] = new w_select(menuOf(pend[i]), vr_action_labels);
 		table->dual_add(btn_w[i]->label(vr_button_labels[i]), d);
 		table->dual_add(btn_w[i], d);
 	}
 
 	placer->add(table, true);
+	if (weaponFaces) {
+		layout_text = new w_static_text(layoutLine);
+		placer->dual_add(layout_text, d);
+	}
 	placer->add(new w_spacer(), true);
 	placer->dual_add(new w_static_text("Triggers = fire/aim, grips = two-handed, sticks = move/turn."), d);
+	if (weaponFaces)
+		placer->dual_add(new w_static_text("VR Weapon Handling sets the face buttons around Action / Use."), d);
 	placer->dual_add(new w_static_text("The left menu button always opens Quit."), d);
 	placer->add(new w_spacer(), true);
 
@@ -1872,7 +1944,7 @@ static void vr_controls_dialog(void *arg)
 	d.set_widget_placer(placer);
 	clear_screen();
 
-	if (d.run() == 0) {	// Accepted (button selection index IS the VR_ACT_* value)
+	if (d.run() == 0) {	// Accepted (a button's selection index -> its VR_ACT_* value via vr_action_menu)
 		vr->dominantHand   = hand_w->get_selection();
 		vr->switchSticks   = switch_sticks_w->get_selection() ? 1 : 0;
 		vr->snapTurn       = turn_style_w->get_selection();
@@ -1883,8 +1955,10 @@ static void vr_controls_dialog(void *arg)
 		vr->aimPitchAdjust = vr_aim_pitch_values[aim_pitch_w->get_selection()];
 		vr->punchSpeed     = vr_punch_strength_values[punch_strength_w->get_selection()];
 		vr->heightAdjustM  = vr_height_adjust_values[height_adjust_w->get_selection()];
-		for (int i = 0; i < VR_BTN_COUNT; ++i)
-			vr->buttonAction[i] = btn_w[i]->get_selection();
+		for (int i = 0; i < VR_BTN_COUNT; ++i) {
+			if (btn_w[i]) pend[i] = actionOf(btn_w[i]->get_selection());
+			vr->buttonAction[i] = pend[i];
+		}
 		write_preferences();
 	}
 }
@@ -1921,8 +1995,8 @@ static void vr_experimental_dialog(void *arg)
 
 	placer->add(table, true);
 	placer->add(new w_spacer(), true);
-	placer->dual_add(new w_static_text("Weapon Select needs VR Weapon Handling. Hold X or A (whichever is"), d);
-	placer->dual_add(new w_static_text("not Use) and flick the turn stick up/down; grip a free hand to draw."), d);
+	placer->dual_add(new w_static_text("VR Weapon Handling: the face buttons opposite Action / Use release each"), d);
+	placer->dual_add(new w_static_text("hand's magazine; Weapon Select: hold the other one, twist that wrist."), d);
 	placer->dual_add(new w_static_text("Wrist HUD: health, oxygen and radar on your weapon hand's wrist; the"), d);
 	placer->dual_add(new w_static_text("weapon panel and the map on the other. Turn a wrist to you to read it."), d);
 	placer->add(new w_spacer(), true);

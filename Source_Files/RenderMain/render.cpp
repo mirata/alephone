@@ -1115,6 +1115,25 @@ static void vr_visible_holsters(short out[VR_HOLSTER_COUNT])
 	}
 }
 
+// Holster setup with weapon select on: only the active weapon's holster (both sides for a two-fisted one)
+// and the ammo pouches are shown and can be moved -- the other holsters' boxes were just in the way, and
+// only one weapon ever hangs on the body (Daniel, 2026-10-20). The active weapon is the chosen one, else
+// the one in hand. Without weapon select every slot is.
+static bool vr_setup_slot_shown(int slot)
+{
+	if (!VR_WeaponSelectModeActive() || VR_HolsterSlotIsPouch(slot)) return true;
+	short wt = vr_ws_filter();
+	if (wt == NONE) {
+		vr_hands_state hs;
+		vr_get_hands_state(hs);
+		wt = hs.primary;
+	}
+	if (wt == NONE) return false;
+	if (VR_GetHolsterSlotWeapon(slot) == wt) return true;
+	const int mirror = VR_GetMirrorHolsterSlot(slot);
+	return mirror != VR_HOLSTER_NONE && weapon_is_twofisted(wt) && VR_GetHolsterSlotWeapon(mirror) == wt;
+}
+
 // ---- VR physical weapons: holster & pouch setup mode ---------------------------------------------
 // Entered from the in-game menu (the exit button, shell.cpp). Every body anchor -- holsters and both
 // ammo pouches -- shows as a box in its own orientation with its weapon hanging in it. Grip near one and it
@@ -1214,6 +1233,7 @@ static bool vr_update_anchor_setup(const view_data* view)
 			// Nearest anchor whose box the hand is in.
 			int best = -1; float bestD2 = 0.f;
 			for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot) {
+				if (!vr_setup_slot_shown(slot)) continue;
 				vr_holster_anchor a;
 				VR_GetHolsterAnchorForPlayer(slot, VR_EyeHeightM(), &a);
 				const float dx = hb[0]-a.x, dy = hb[1]-a.y, dz = hb[2]-a.z;
@@ -1362,6 +1382,10 @@ static void vr_update_weapon_select_inner(void);
 // (in weapons) it currently stands at. s_wsDialBase -1 = not anchored yet.
 static float s_wsDialAnchor = 0.f;
 static int   s_wsDialBase = -1, s_wsDialOff = 0;
+// What the weapon wheel draws (render_vr_weapon_select_image): valid while selecting with the dial live.
+static bool  s_wsWheelOk = false;
+static int   s_wsWheelHand = 0;
+static float s_wsWheelStep = 30.f, s_wsWheelNeedle = 0.f;   // deg per weapon; the wrist's twist from the anchor
 // Once per frame: the selection (stepping while held, committing on release), shared with the HUD.
 static void vr_update_weapon_select(void)
 {
@@ -1413,6 +1437,7 @@ static void vr_update_weapon_select_inner(void)
 		dialAnchor();
 	}
 	s_wsWasHeld = held;
+	s_wsWheelOk = false;
 	if (held && dialOk) {
 		if (s_wsDialBase < 0 || s_wsDialBase >= (int)carried.size()) dialAnchor();
 		float d = dialDeg - s_wsDialAnchor;            // unwrapped into -180..180
@@ -1434,6 +1459,11 @@ static void vr_update_weapon_select_inner(void)
 				}
 			}
 		}
+		// for the wheel: the needle is the twist from the (possibly slid) anchor
+		float dn = dialDeg - s_wsDialAnchor;
+		if (dn > 180.f) dn -= 360.f; else if (dn < -180.f) dn += 360.f;
+		s_wsWheelOk = true; s_wsWheelHand = dialHand;
+		s_wsWheelStep = dialStep; s_wsWheelNeedle = dn;
 	}
 	if (held) {
 		const int step = VR_TakeWeaponSelectStep();
@@ -3933,47 +3963,51 @@ static bool vr_ws_has_hud_image(short wt)
 	return bmp != nullptr;
 }
 
+// The weapon wheel (Daniel, 2026-10-20): while selecting with the wrist dial live, EVERY carried weapon's
+// picture sits on a fixed arc around the select hand, first at 11 o'clock to last at 5 (mirrored, 1 to 7, for
+// a right-hand wheel), in the order the wrist twist steps through them. A thin green arc runs inside the
+// pictures (the per-weapon ticks and a wrist needle are commented out). The chosen picture is full size and
+// bright, the rest smaller and dim. Without the
+// dial (one weapon, controller lost) just the chosen picture shows above the hand, as before.
 static void render_vr_weapon_select_image(view_data* view)
 {
 	if (!VR_WeaponSelectModeActive() || !VR_WeaponSelectHeld() || s_wsCandidate == NONE) return;
-	const shape_descriptor sd = vr_ws_hud_shape(s_wsCandidate);
-	if (sd == UNONE) return;
-	bitmap_definition* bmp = nullptr; void* shade = nullptr;
-	extended_get_shape_bitmap_and_shading_table(GET_DESCRIPTOR_COLLECTION(sd), GET_DESCRIPTOR_SHAPE(sd), &bmp, &shade,
-	                                            _shading_normal);
-	if (!bmp || bmp->width <= 0 || bmp->height <= 0) return;
 
 	vr_body_frame bf;
 	vr_get_body_frame(view, bf);
 	const int domHand = VR_Settings()->dominantHand ? 0 : 1;   // 0 = left
+	std::vector<short> carried;
+	vr_ws_carried(carried);
+	const bool wheel = s_wsWheelOk && s_wsDialBase >= 0 && s_wsDialBase < (int)carried.size() && carried.size() >= 2;
 	float pos[3], wr[3], wu[3], wf[3];
-	if (!vr_hand_world_pose(bf, domHand, pos, wr, wu, wf)) return;
+	if (!vr_hand_world_pose(bf, wheel ? s_wsWheelHand : domHand, pos, wr, wu, wf)) return;
 	float bRight[3], bUp[3], bFwd[3];
 	vr_room_dir_to_world(bf, bf.right, bRight);
 	vr_room_dir_to_world(bf, bf.up, bUp);
 	vr_room_dir_to_world(bf, bf.fwd, bFwd);
+	const float W = bf.W;
 
 	// The HUD's own sizes: one scale for every picture, set so M2's rocket launcher is 9 cm across (Daniel:
 	// 18 cm on 2026-10-10, halved 2026-10-18) -- a small picture stays small rather than being stretched.
 	const float kWsRefWidthM = 0.09f;
-	float mPerPx = kWsRefWidthM / 160.f;
+	float refPx = 160.f;
 	{
 		const shape_descriptor ref = vr_ws_hud_shape(_weapon_missile_launcher);
 		bitmap_definition* rb = nullptr; void* rs = nullptr;
 		if (ref != UNONE)
 			extended_get_shape_bitmap_and_shading_table(GET_DESCRIPTOR_COLLECTION(ref), GET_DESCRIPTOR_SHAPE(ref),
 			                                            &rb, &rs, _shading_normal);
-		if (rb && rb->width > 8) mPerPx = kWsRefWidthM / float(rb->width);
+		if (rb && rb->width > 8) refPx = float(rb->width);
 	}
-	const float W  = bf.W;
-	const float hw = 0.5f * float(bmp->width)  * mPerPx * W;
-	const float hh = 0.5f * float(bmp->height) * mPerPx * W;
-	float c[3];
-	for (int k = 0; k < 3; ++k) c[k] = pos[k] + bUp[k] * (0.08f * W + hh);   // sitting just above the hand
 
-	// Billboard: square on to the eyes. Right is across the line of sight and level; up completes it. The
-	// signs are fixed against the body frame (a picture in front of you, facing back at you, has the body's
-	// right and up) so it never mirrors whichever way the world axes are handed.
+	// The wheel's plane: square on to the eyes, its top tipped as far up as that allows -- turned only about
+	// the body's level right-hand axis, never about the line of sight, so lowering the hand (looking down on
+	// it) tilts it to face you but never spins it (Daniel, 2026-10-20). The signs are fixed against the body
+	// frame (a picture in front of you, facing back at you, has the body's right and up) so it never mirrors
+	// whichever way the world axes are handed.
+	static const float kWheelRadiusM = 0.13f, kWheelLiftM = 0.05f;
+	float c[3];   // the wheel's centre (or, without the wheel, where the picture's bottom sits)
+	for (int k = 0; k < 3; ++k) c[k] = pos[k] + bUp[k] * ((wheel ? kWheelLiftM : 0.08f) * W);
 	auto cross = [](const float a[3], const float b[3], float o[3]) {
 		o[0] = a[1]*b[2] - a[2]*b[1]; o[1] = a[2]*b[0] - a[0]*b[2]; o[2] = a[0]*b[1] - a[1]*b[0];
 	};
@@ -3986,26 +4020,155 @@ static void render_vr_weapon_select_image(view_data* view)
 	};
 	float toEye[3] = { bf.origin[0]-c[0], bf.origin[1]-c[1], bf.origin[2]-c[2] };
 	if (!norm(toEye)) return;
-	const float back[3] = { -bFwd[0], -bFwd[1], -bFwd[2] };
-	float ref[3];
-	cross(bUp, back, ref);
-	const float rSign = dot(ref, bRight) < 0.f ? -1.f : 1.f;
 	float r[3], u[3];
-	cross(bUp, toEye, r);
-	if (!norm(r)) { for (int k = 0; k < 3; ++k) r[k] = bRight[k]; }   // looking straight down at it
-	for (int k = 0; k < 3; ++k) r[k] *= rSign;
-	cross(toEye, r, u);
-	norm(u);
-	if (dot(u, bUp) < 0.f) for (int k = 0; k < 3; ++k) u[k] = -u[k];
+	cross(toEye, bRight, u);                      // up: across the line of sight, square to the body's right
+	if (!norm(u)) { for (int k = 0; k < 3; ++k) u[k] = bUp[k]; }
+	// top away from you: up when it is in front of you, forward when you look down on it
+	if (dot(u, bUp) + dot(u, bFwd) < 0.f) for (int k = 0; k < 3; ++k) u[k] = -u[k];
+	cross(u, toEye, r);                           // right: square to both, on the body's right side
+	if (!norm(r)) { for (int k = 0; k < 3; ++k) r[k] = bRight[k]; }
+	if (dot(r, bRight) < 0.f) for (int k = 0; k < 3; ++k) r[k] = -r[k];
 
-	float verts[4][3];
-	for (int k = 0; k < 3; ++k) {
-		verts[0][k] = c[k] - hw*r[k] + hh*u[k];
-		verts[1][k] = c[k] + hw*r[k] + hh*u[k];
-		verts[2][k] = c[k] + hw*r[k] - hh*u[k];
-		verts[3][k] = c[k] - hw*r[k] - hh*u[k];
+	// One picture, centred at p, `widthM` metres for the reference picture.
+	auto picture = [&](short wt, const float p[3], float widthM, float alpha) {
+		const shape_descriptor sd = vr_ws_hud_shape(wt);
+		if (sd == UNONE) return;
+		bitmap_definition* bmp = nullptr; void* shade = nullptr;
+		extended_get_shape_bitmap_and_shading_table(GET_DESCRIPTOR_COLLECTION(sd), GET_DESCRIPTOR_SHAPE(sd), &bmp,
+		                                            &shade, _shading_normal);
+		if (!bmp || bmp->width <= 0 || bmp->height <= 0) return;
+		const float mPerPx = widthM / refPx;
+		const float hw = 0.5f * float(bmp->width)  * mPerPx * W;
+		const float hh = 0.5f * float(bmp->height) * mPerPx * W;
+		float verts[4][3];
+		for (int k = 0; k < 3; ++k) {
+			verts[0][k] = p[k] - hw*r[k] + hh*u[k];
+			verts[1][k] = p[k] + hw*r[k] + hh*u[k];
+			verts[2][k] = p[k] + hw*r[k] - hh*u[k];
+			verts[3][k] = p[k] - hw*r[k] - hh*u[k];
+		}
+		OGL_RenderVRHudShapeQuad(sd, verts, alpha);
+	};
+
+	if (!wheel) {
+		const shape_descriptor sd = vr_ws_hud_shape(s_wsCandidate);
+		if (sd == UNONE) return;
+		bitmap_definition* bmp = nullptr; void* shade = nullptr;
+		extended_get_shape_bitmap_and_shading_table(GET_DESCRIPTOR_COLLECTION(sd), GET_DESCRIPTOR_SHAPE(sd), &bmp,
+		                                            &shade, _shading_normal);
+		if (!bmp || bmp->width <= 0 || bmp->height <= 0) return;
+		float p[3];
+		const float hh = 0.5f * float(bmp->height) * (kWsRefWidthM / refPx) * W;
+		for (int k = 0; k < 3; ++k) p[k] = c[k] + bUp[k] * hh;   // sitting just above the hand
+		picture(s_wsCandidate, p, kWsRefWidthM, 1.f);
+		return;
 	}
-	OGL_RenderVRHudShapeQuad(sd, verts);
+
+	// On the wheel: clockwise from 12 o'clock as the player sees it = +angle -- mirrored (anticlockwise) for a
+	// right-hand wheel button, as the dial's twist is (VR_GetWeaponSelectRoll).
+	const float d2r = 0.01745329f;
+	const float R = kWheelRadiusM * W;
+	const float mir = s_wsWheelHand == 1 ? -1.f : 1.f;
+	auto onWheel = [&](float deg, float radius, float o[3]) {
+		const float s = sinf(mir * deg * d2r), co = cosf(deg * d2r);
+		for (int k = 0; k < 3; ++k) o[k] = c[k] + radius * (s * r[k] + co * u[k]);
+	};
+	const int n = (int)carried.size();
+	// A fixed arc (Daniel, 2026-10-20): for a left-hand wheel the first weapon always at 11 o'clock and the
+	// last at 5 (round through 3), the rest evenly between, whichever one the press began on -- nothing points
+	// at it, so it need not line up with the wrist; a right-hand wheel mirrors it (1 round through 9 to 7).
+	// The selection is still relative to the wrist (the dial); the wheel just shows where you are.
+	static const float kWheelFirstDeg = -30.f, kWheelLastDeg = 150.f, kWheelArcPadDeg = 12.f;
+	const float step = (kWheelLastDeg - kWheelFirstDeg) / (float)(n - 1);
+	const float a0 = kWheelFirstDeg, a1 = kWheelLastDeg;   // the first and last weapon
+	// pictures sized to their spacing on the arc: the others a little under it, the chosen one larger
+	const float spacing = kWheelRadiusM * step * d2r;
+	const float otherW  = std::min(0.06f, std::max(0.03f, spacing * 1.05f));
+	const float chosenW = std::min(kWsRefWidthM, otherW * 1.5f);
+	int chosen = -1;
+	for (int i = 0; i < n; ++i) {
+		if (carried[i] == s_wsCandidate) { chosen = i; continue; }   // drawn last, on top
+		float p[3]; onWheel(a0 + i * step, R, p);
+		picture(carried[i], p, otherW, 0.4f);
+	}
+
+	// The arc: dim like the unchosen pictures, with the chosen weapon's stretch of it (half a step either side,
+	// out to the arc's end for the first and last) at full brightness. That bright stretch glides to a newly
+	// chosen weapon rather than jumping, so the arc seems to fill in round to it (Daniel, 2026-10-20).
+	const float arcR = R * 0.62f;
+	const float lo = a0 - kWheelArcPadDeg, hi = a1 + kWheelArcPadDeg;
+	float hiFrom = lo, hiTo = lo;
+	if (chosen >= 0) {
+		const float ca = a0 + chosen * step;
+		const float tFrom = chosen == 0     ? lo : ca - 0.5f * step;
+		const float tTo   = chosen == n - 1 ? hi : ca + 0.5f * step;
+		static float s_from = 0.f, s_to = 0.f;
+		static uint32_t s_frame = 0;
+		static uint64_t s_ms = 0;
+		const uint64_t now = machine_tick_count();
+		if (s_frame != s_vrFrameNo) {                 // once per frame, not per eye
+			const bool fresh = s_ms == 0 || now - s_ms > 150;   // a new hold: start where it is
+			const float dt = fresh ? 1.f : float(now - s_ms) / 1000.f;
+			const float k = 1.f - expf(-dt / 0.06f);  // ~60 ms ease
+			s_from += (tFrom - s_from) * k;
+			s_to   += (tTo   - s_to)   * k;
+			s_frame = s_vrFrameNo; s_ms = now;
+		}
+		hiFrom = s_from; hiTo = s_to;
+	}
+	std::vector<float> dim, lit;
+	auto arc = [&](std::vector<float>& v, float from, float to) {
+		if (to - from < 0.01f) return;
+		const int segs = std::max(2, (int)((to - from) / 4.f));
+		float p0[3], p1[3];
+		for (int i = 0; i < segs; ++i) {
+			onWheel(from + (to - from) * i / segs, arcR, p0);
+			onWheel(from + (to - from) * (i + 1) / segs, arcR, p1);
+			v.insert(v.end(), p0, p0 + 3); v.insert(v.end(), p1, p1 + 3);
+		}
+	};
+	arc(dim, lo, std::max(lo, hiFrom));
+	arc(lit, std::max(lo, hiFrom), std::min(hi, hiTo));
+	arc(dim, std::min(hi, hiTo), hi);
+	// Ticks and needle: off for now (Daniel, 2026-10-20), kept for if they come back.
+	// for (int i = 0; i < n; ++i) {
+	// 	onWheel(a0 + i * step, arcR, p0);
+	// 	onWheel(a0 + i * step, arcR * (i == chosen ? 1.22f : 1.12f), p1);
+	// 	seg(p0, p1);
+	// }
+	// const float nd = std::max(a0 - 0.5f * step, std::min(a1 + 0.5f * step, s_wsWheelNeedle));
+	// onWheel(nd, arcR * 0.15f, p0);
+	// onWheel(nd, arcR * 0.95f, p1);
+	// seg(p0, p1);
+	glUseProgram(0);
+	glDisable(GL_TEXTURE_2D);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE);   // light, like the pictures
+	glLineWidth(2.0f);
+	auto drawLines = [](const std::vector<float>& v, float alpha) {
+		if (v.empty()) return;
+		glColor4f(0.f, 1.f, 0.f, alpha);   // pure green (Daniel, 2026-10-20)
+		glVertexPointer(3, GL_FLOAT, 0, v.data());
+		glDrawArrays(GL_LINES, 0, (GLsizei)(v.size() / 3));
+	};
+	drawLines(dim, 0.4f);                  // as the unchosen pictures
+	drawLines(lit, 1.f);
+	glLineWidth(1.0f);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glDisable(GL_BLEND);
+	glEnable(GL_DEPTH_TEST);
+	glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+	glEnable(GL_TEXTURE_2D);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+
+	if (chosen >= 0) {
+		float p[3]; onWheel(a0 + chosen * step, R, p);
+		picture(carried[chosen], p, chosenW, 1.f);
+	}
 }
 
 // ---- the hand model stays on what it is holding ----------------------------------------------------
@@ -5156,6 +5319,7 @@ static void render_vr_attach_gizmos(view_data* view)
 		const bool isSel     = (slot == selSlot);
 		const bool hasWeapon = !isPouch && vr_holster_occupant(slot) != NONE;
 		if (!setupBoxes && !isPouch && !isSel) continue;  // outside setup: only pouches + the tuner target
+		if (setupBoxes && !isSel && !vr_setup_slot_shown(slot)) continue;   // weapon select: the active weapon's only
 		// Setup: a slot with a weapon hanging in it is shown by that weapon's own outline
 		// (render_vr_holstered_weapons), not a box.
 		if (setupBoxes && !isPouch && !isSel && shownWeapon[slot] != NONE) continue;

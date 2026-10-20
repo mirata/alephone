@@ -3845,7 +3845,7 @@ bool OGL_RenderVRWeaponQuad(rectangle_definition& RR, float verts[4][3], bool wo
 	return true;
 }
 
-bool OGL_RenderVRHudShapeQuad(shape_descriptor shape, float verts[4][3])
+bool OGL_RenderVRHudShapeQuad(shape_descriptor shape, float verts[4][3], float alpha)
 {
 	if (!OGL_IsActive()) return false;
 
@@ -3881,6 +3881,8 @@ bool OGL_RenderVRHudShapeQuad(shape_descriptor shape, float verts[4][3])
 	// Light only, never opaque (Daniel, 2026-10-10: "like photoshop's screen"): ADDITIVE, weighted by the
 	// texel's alpha so transparent pixels add nothing. True screen (src*(1-dst)) can't also honour the alpha
 	// with fixed blend factors; additive is its nearest. Set after RenderNormal so nothing overrides it.
+	// `alpha` dims the whole picture (the weapon wheel's unchosen weapons).
+	glColor4f(1.0f, 1.0f, 1.0f, alpha);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE);
 	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);

@@ -140,6 +140,40 @@ cycling had never been disabled in this mode.
   follow-up: a visible arc of weapon icons. Select picture halved (rocket launcher 9 cm, `kWsRefWidthM`).
   In weapon select mode the holstered set draws SOLID and plain (no ghost/outline/hover rim) while
   selecting and when looking down; holster setup keeps its outlines.
+  2026-10-20 WEAPON WHEEL (deployed, awaiting confirm): while selecting with the dial live, every carried
+  weapon's HUD picture sits on an arc (`kWheelRadiusM` 13 cm, centre `kWheelLiftM` 5 cm above the select
+  hand, billboarded) at the twist that picks it: the press's weapon at 12 o'clock, later ones clockwise. A
+  thin arc with a tick per weapon + a needle following the wrist; chosen picture bright and 1.5x, the rest
+  dim (`OGL_RenderVRHudShapeQuad` gained an alpha). Falls back to the single picture without the dial.
+  Arc pure green; ticks + needle commented out (may come back). Arc now FIXED: first weapon at 11
+  o'clock, last at 5 (left-hand wheel; mirrored 1 -> 7 for the right). Arc dim (0.4, like the unchosen
+  pictures); the chosen weapon's stretch is full-bright and glides to a new choice (~60 ms ease).
+  Wheel plane only tilts about the body's level right axis (top up, or forward when looking down on it):
+  lowering the hand no longer spins the pictures (the old level-right-across-the-line-of-sight basis
+  swung round when looking straight down).
+  2026-10-20 HOLSTER SETUP with weapon select on: only the active weapon's holster(s) (chosen weapon,
+  else the one in hand; both sides for magnum/shotgun) and the two pouches show and can be grabbed
+  (`vr_setup_slot_shown`). Holster + pouch DEFAULTS for all three games = Daniel's M2 setup with the
+  hip and chest pairs averaged into exact mirrors (M1 leaves out the chest pair; Infinity's left_thigh
+  for the SMG mirrors right_thigh). Infinity magwells copied from M2 (SMG untouched); M2's re-tuned
+  rifle wells + flamethrower grab spot baked into its MML. Device prefs' holster overrides cleared (and
+  Infinity's non-SMG attach overrides) so the defaults show; backups in the session scratchpad.
+  Then (same day) Daniel's Infinity tweak became the default everywhere: ammo pouches (averaged into a
+  mirror pair, ±0.096 m) and the rifle's front_center in all three games, the SMG's left_thigh in Infinity.
+  IDEA (asked 2026-10-20, not built): TRACERS for pistol / rifle primary / SMG / shotgun -- those bullets
+  are real, invisible projectiles (~85 m/s, 1 WU a tick), so a render-only streak per live bullet
+  (interpolated positions exist) is feasible; it must start at the muzzle, since shots leave the head.
+  BINDINGS (2026-10-20, final after trying a two-column set and Prev/Next relabelling -- both hands need a
+  release): VR weapon handling FIXES the face buttons around Action / Use: Use's button keeps Use, the
+  same button on the other controller (A<->X, B<->Y) is the WEAPON WHEEL (weapon select on; else its own
+  binding), and the other row on BOTH controllers is that hand's MAGAZINE RELEASE (`VR_WeaponButtonLayout`,
+  `vr_button_mapped`). Default Use = A -> X wheel, B + Y releases. Stick clicks stay freely bindable; the
+  Controls dialog prints the live layout. SUPERSEDED notes follow:
+  (`vr_button_mapped` in vr_openxr.cpp). The Controls menu relabels those two entries when the features are
+  on. No more automatic Y/B eject or X/A wheel: defaults X = Prev (wheel), Y = Next (eject). Menu index ->
+  action via `vr_action_menu` ("2D Offset Test" no longer offered). Eject acts on the pressed button's hand
+  (stick clicks included). A right-hand wheel button MIRRORS the dial (anticlockwise = next, same wrist
+  roll) and the wheel drawing.
 - 2026-10-18 (deployed, awaiting confirm): PISTOL SUPPORT GRIP. Pistols / fusion stay one-handed AIM
   (<no_two_handed_weapon>), but the support hand gripping at the new pistol <vr_foregrip> (under the grip,
   all 3 games, first guesses) latches a support grip (`VR_IsSupportGripActive`, `VR_SetSupportGripOnly`)

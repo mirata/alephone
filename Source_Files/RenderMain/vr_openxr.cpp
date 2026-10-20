@@ -983,6 +983,8 @@ extern "C" bool VR_InitEGL(void)
 }
 
 // ---- frame-scoped state (between VR_BeginFrame and VR_SubmitFrame) ----
+static int vr_button_mapped(int i);   // below, with VR_ActionHeld
+
 namespace {
 	XrCompositionLayerProjectionView s_layerViews[kEyes] = {};
 	XrPosef  s_stageFromEye[kEyes] = {};
@@ -1165,21 +1167,34 @@ namespace {
 		}
 	}
 
-	// Weapon select mode: holding the select button (X or A, whichever is not Use -- Daniel, 2026-10-10)
-	// opens the selection at once; while it is held the turn stick's up/down flicks step through the weapons
-	// (and the stick does not turn you), and letting go commits.
+	// Weapon select mode: holding the weapon wheel button opens the selection at once; while it is held the
+	// wrist twist (render.cpp) and the turn stick's up/down flicks step through the weapons (and the stick
+	// does not turn you), and letting go commits. The button is the face button opposite Action / Use (see
+	// VR_WeaponButtonLayout / vr_button_mapped).
 	void updateWeaponSelectInput() {
 		s_effX = s_xBtn; s_effA = s_action;
 		if (!VR_WeaponSelectModeActive()) {
 			s_wsSelecting = false; s_wsStep = 0; s_wsStickDir = 0;
 			return;
 		}
-		const bool selectIsA = s_settings.buttonAction[VR_BTN_X] == VR_ACT_ACTION_USE &&
-		                       s_settings.buttonAction[VR_BTN_A] != VR_ACT_ACTION_USE;
-		const bool held = selectIsA ? s_action : s_xBtn;
-		s_wsHand = selectIsA ? 1 : 0;
-		if (selectIsA) s_effA = false; else s_effX = false;   // it is the select button now, nothing else
-		if (held && !s_wsSelecting) { s_wsSelecting = true; s_wsStep = 0; s_wsStickDir = 0; }
+		bool held = false, bound = false;
+		int heldHand = -1;
+		const int domIdx  = s_settings.dominantHand ? 0 : 1;
+		const int moveIdx = s_settings.switchSticks ? domIdx : 1 - domIdx, turnIdx = 1 - moveIdx;
+		for (int i = 0; i < VR_BTN_COUNT; ++i) {
+			if (vr_button_mapped(i) != VR_ACT_WEAPON_WHEEL) continue;
+			bound = true;
+			const bool down = i == VR_BTN_A ? s_action : i == VR_BTN_B ? s_bBtn : i == VR_BTN_X ? s_xBtn :
+			                  i == VR_BTN_Y ? s_yBtn : i == VR_BTN_MOVE_CLICK ? s_stickClick[moveIdx] : s_stickClick[turnIdx];
+			const int hand  = (i == VR_BTN_A || i == VR_BTN_B) ? 1 : (i == VR_BTN_X || i == VR_BTN_Y) ? 0 :
+			                  i == VR_BTN_MOVE_CLICK ? moveIdx : turnIdx;
+			if (down) { held = true; if (heldHand < 0) heldHand = hand; }
+		}
+		(void)bound;
+		if (held && !s_wsSelecting) {
+			s_wsSelecting = true; s_wsStep = 0; s_wsStickDir = 0;
+			s_wsHand = heldHand < 0 ? 0 : heldHand;   // the wheel's hand, for the whole hold
+		}
 		if (s_wsSelecting) {
 			const float y = s_turnY;
 			int dir = s_wsStickDir;
@@ -2029,14 +2044,15 @@ extern "C" bool VR_WeaponSelectHeld(void)      { return s_wsSelecting; }
 extern "C" int  VR_TakeWeaponSelectStep(void)  { const int n = s_wsStep; s_wsStep = 0; return n; }
 extern "C" bool VR_TakeWeaponSelectCommit(void){ const bool c = s_wsCommit; s_wsCommit = false; return c; }
 // Weapon select dial: the twist of the select hand's wrist, in degrees -- 0 with the controller upright,
-// + turning clockwise as the player sees it (the top toward 3 o'clock), from the aim pose's right and up
-// against stage up.
+// from the aim pose's right and up against stage up. + is clockwise as the player sees it (the top toward
+// 3 o'clock) for the LEFT hand and anticlockwise for the RIGHT, so the same wrist roll (thumb outward)
+// steps forward on either hand -- the wheel is drawn mirrored to match (Daniel, 2026-10-20).
 extern "C" bool VR_GetWeaponSelectRoll(int* hand, float* deg)
 {
 	if (!s_wsSelecting || !s_aimValid[s_wsHand]) return false;
 	float m[16]; mat_from_pose(m, s_aimStage[s_wsHand]);
 	*hand = s_wsHand;
-	*deg = std::atan2(-m[1], m[5]) * (180.0f / 3.14159265358979f);
+	*deg = std::atan2(-m[1], m[5]) * (180.0f / 3.14159265358979f) * (s_wsHand == 1 ? -1.f : 1.f);
 	return true;
 }
 extern "C" bool VR_GetAction(void)             { return s_action; }
@@ -2061,6 +2077,40 @@ extern "C" bool VR_GetTurnStickClick(void)
 	return s_stickClick[turnIdx];
 }
 
+// The fixed weapon handling face buttons (vr_openxr.h): Use's button, the wheel opposite it on the other
+// controller, and the other row on both controllers as the releases (ejectBtn[hand], 0 = left).
+extern "C" void VR_WeaponButtonLayout(int* useBtn, int* wheelBtn, int ejectBtn[2])
+{
+	const int face[4] = { VR_BTN_A, VR_BTN_X, VR_BTN_B, VR_BTN_Y };
+	int use = VR_BTN_A;
+	for (int k = 0; k < 4; ++k)
+		if (s_settings.buttonAction[face[k]] == VR_ACT_ACTION_USE) { use = face[k]; break; }
+	auto opposite = [](int b) {
+		return b == VR_BTN_A ? VR_BTN_X : b == VR_BTN_X ? VR_BTN_A : b == VR_BTN_B ? VR_BTN_Y : VR_BTN_B;
+	};
+	const bool lowerRow = (use == VR_BTN_A || use == VR_BTN_X);
+	*useBtn = use;
+	*wheelBtn = opposite(use);
+	ejectBtn[0] = lowerRow ? VR_BTN_Y : VR_BTN_X;   // left controller
+	ejectBtn[1] = lowerRow ? VR_BTN_B : VR_BTN_A;   // right controller
+}
+
+// The action a button does now: its binding, except that VR weapon handling fixes the face buttons (the
+// releases, and the wheel while weapon select is on -- vr_openxr.h). Eject / wheel bound directly (older
+// prefs) do nothing.
+static int vr_button_mapped(int i)
+{
+	int mapped = s_settings.buttonAction[i];
+	if (mapped == VR_ACT_EJECT_MAG || mapped == VR_ACT_WEAPON_WHEEL) mapped = VR_ACT_NONE;
+	if (VR_PhysicalWeaponsActive() && mapped != VR_ACT_ACTION_USE) {
+		int use, wheel, eject[2];
+		VR_WeaponButtonLayout(&use, &wheel, eject);
+		if (i == eject[0] || i == eject[1])                 mapped = VR_ACT_EJECT_MAG;
+		else if (i == wheel && VR_WeaponSelectModeActive()) mapped = VR_ACT_WEAPON_WHEEL;
+	}
+	return mapped;
+}
+
 // True while any bindable button mapped to `action` is held. Buttons are indexed by VR_BTN_*; the
 // two stick-clicks are role-based (follow handedness) via the accessors above. Multiple buttons can
 // share an action -- the states are OR'd.
@@ -2075,30 +2125,25 @@ extern "C" bool VR_ActionHeld(int action)
 		VR_GetMoveStickClick(),   // VR_BTN_MOVE_CLICK
 		VR_GetTurnStickClick(),   // VR_BTN_TURN_CLICK
 	};
-	// VR weapon handling: Y and B are the magazine release, whatever they are bound to for normal play.
-	// The normal bindings come straight back when the mode is off.
-	const bool weaponMode = VR_PhysicalWeaponsActive();
-	for (int i = 0; i < VR_BTN_COUNT; ++i) {
-		int mapped = s_settings.buttonAction[i];
-		if (weaponMode && (i == VR_BTN_Y || i == VR_BTN_B)) mapped = VR_ACT_EJECT_MAG;
-		if (mapped == action && btn[i]) return true;
-	}
+	for (int i = 0; i < VR_BTN_COUNT; ++i)
+		if (vr_button_mapped(i) == action && btn[i]) return true;
 	return false;
 }
 
-// VR_ActionHeld, but only the face buttons on one controller: hand 0 = left (X, Y), 1 = right (A, B).
-// Lets the magazine release act on the gun in the hand whose button was pressed.
+// VR_ActionHeld, but only the buttons on one controller: hand 0 = left (X, Y), 1 = right (A, B), plus
+// whichever stick click is on that hand. Lets the magazine release act on the gun in the hand whose button
+// was pressed.
 extern "C" bool VR_ActionHeldOnHand(int action, int hand)
 {
 	if (action <= VR_ACT_NONE || action >= VR_ACT_COUNT || hand < 0 || hand > 1) return false;
-	const bool weaponMode = VR_PhysicalWeaponsActive();
-	const int  buttons[2][2] = { { VR_BTN_X, VR_BTN_Y }, { VR_BTN_A, VR_BTN_B } };
-	for (int j = 0; j < 2; ++j) {
-		const int i = buttons[hand][j];
-		const bool down = (i == VR_BTN_A) ? s_effA : (i == VR_BTN_B) ? s_bBtn : (i == VR_BTN_X) ? s_effX : s_yBtn;
-		int mapped = s_settings.buttonAction[i];
-		if (weaponMode && (i == VR_BTN_Y || i == VR_BTN_B)) mapped = VR_ACT_EJECT_MAG;
-		if (mapped == action && down) return true;
+	const int domIdx  = s_settings.dominantHand ? 0 : 1;
+	const int moveIdx = s_settings.switchSticks ? domIdx : 1 - domIdx;
+	const int buttons[2][2] = { { VR_BTN_X, VR_BTN_Y }, { VR_BTN_A, VR_BTN_B } };
+	for (int j = 0; j < 3; ++j) {
+		const int i = j < 2 ? buttons[hand][j] : (hand == moveIdx ? VR_BTN_MOVE_CLICK : VR_BTN_TURN_CLICK);
+		const bool down = (i == VR_BTN_A) ? s_effA : (i == VR_BTN_B) ? s_bBtn : (i == VR_BTN_X) ? s_effX :
+		                  (i == VR_BTN_Y) ? s_yBtn : (i == VR_BTN_MOVE_CLICK) ? VR_GetMoveStickClick() : VR_GetTurnStickClick();
+		if (vr_button_mapped(i) == action && down) return true;
 	}
 	return false;
 }
@@ -4444,6 +4489,7 @@ extern "C" bool VR_WeaponSelectHeld(void)      { return false; }
 extern "C" int  VR_TakeWeaponSelectStep(void)  { return 0; }
 extern "C" bool VR_TakeWeaponSelectCommit(void){ return false; }
 extern "C" bool VR_GetWeaponSelectRoll(int*, float*) { return false; }
+extern "C" void VR_WeaponButtonLayout(int* u, int* w, int e[2]) { *u = VR_BTN_A; *w = VR_BTN_X; e[0] = VR_BTN_Y; e[1] = VR_BTN_B; }
 extern "C" bool VR_GetAction(void)             { return false; }
 extern "C" bool VR_GetAdvance(void)            { return false; }
 extern "C" bool VR_GetBack(void)               { return false; }

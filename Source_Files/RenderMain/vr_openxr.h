@@ -52,9 +52,18 @@ enum {
 	VR_ACT_SCREENSHOT,       // capture a clean single-eye screenshot to the Screenshots folder
 	VR_ACT_CONSOLE,          // toggle the in-game console (+ the on-screen keyboard) for chat / lua commands
 	VR_ACT_DIAG2D,           // diagnostic: arm/disarm the deliberate "2D image drawn shifted" repro
-	VR_ACT_EJECT_MAG,        // physical weapons: drop the magazine out of the weapon in your hand
+	VR_ACT_EJECT_MAG,        // physical weapons: drop the magazine out of the weapon in your hand (fixed button, see below)
+	VR_ACT_WEAPON_WHEEL,     // weapon select: hold for the weapon wheel, twist that wrist to pick (fixed button, see below)
 	VR_ACT_COUNT
 };
+// VR weapon handling FIXES the four face buttons (Daniel, 2026-10-20) -- both hands need a magazine release:
+// the button bound to Action / Use keeps it; the same button on the other controller (A <-> X, B <-> Y) is
+// the WEAPON WHEEL (with weapon select on; else it keeps its own binding); the other row on BOTH controllers
+// is that hand's MAGAZINE RELEASE. Default (Use on A): X = wheel, B and Y = releases. With no face button on
+// Use, Use is taken to be on A. VR_ActionHeld etc. report the fixed ones as VR_ACT_WEAPON_WHEEL /
+// VR_ACT_EJECT_MAG; the stick clicks stay freely bindable. Neither action is offered in the menu.
+// VR_WeaponButtonLayout: those buttons (VR_BTN_*) from the current bindings, whether or not the mode is on.
+void VR_WeaponButtonLayout(int* useBtn, int* wheelBtn, int ejectBtn[2]);
 
 // ---- Tunable VR comfort/scale settings (the VR preferences menu binds to this) ----
 // One global, sane defaults at startup. Centralises the knobs scattered across the render seam so a
