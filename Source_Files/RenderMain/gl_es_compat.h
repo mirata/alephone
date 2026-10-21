@@ -476,6 +476,9 @@ void a1ffDrawMorphMeshRanges(GLuint posVBO, GLuint texVBO, GLuint ibo,
                              int frameA, int frameB, float mix, const float* color4,
                              int mode, float staticTime,
                              const int* rangeFirst, const int* rangeCount, int nRanges);
+// Which texels the NEXT morph draws keep, for drawing a model with see-through parts (scope glass) in two
+// passes: 0 = all, 1 = only the solid ones (alpha >= cut), 2 = only the see-through ones (alpha < cut).
+void a1ffSetMorphAlphaPass(int pass, float cut);
 #ifdef __cplusplus
 }
 #endif

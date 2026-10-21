@@ -1219,16 +1219,18 @@ static const float vr_height_adjust_values[] = { -0.20f, -0.10f, 0.0f, 0.10f, 0.
 // gives each entry's VR_ACT_* value (what is persisted). VR weapon handling fixes the face buttons (wheel and
 // magazine releases, around wherever Use is -- vr_openxr.h); the dialog says which. "2D Offset Test" (VR_ACT_DIAG2D) is deliberately NOT offered:
 // it arms a deliberate render-glitch repro, which is no use to a player -- the enum value and its shell.cpp
-// handler are untouched, so add it to the lists to bring it back. Screenshot is the promo feature (inert).
+// handler are untouched, so add it to the lists to bring it back. Screenshot is the promo feature: its
+// trigger is disabled (vbl.cpp), so it is left out of both lists for release (2026-10-21) -- uncomment the
+// two entries to offer it again. A saved Screenshot binding shows (and saves) as None.
 static const char *vr_action_labels[] = {
 	"None", "Primary Fire", "Secondary Fire", "Action / Use",
 	"Next Weapon", "Prev Weapon", "Run", "Toggle Map", "Recenter View",
-	"Prev Item", "Next Item", "Screenshot", "Console", NULL
+	"Prev Item", "Next Item", /* "Screenshot", */ "Console", NULL
 };
 static const int vr_action_menu[] = {
 	VR_ACT_NONE, VR_ACT_PRIMARY_FIRE, VR_ACT_SECONDARY_FIRE, VR_ACT_ACTION_USE,
 	VR_ACT_NEXT_WEAPON, VR_ACT_PREV_WEAPON, VR_ACT_RUN, VR_ACT_TOGGLE_MAP, VR_ACT_RECENTER,
-	VR_ACT_INVENTORY_PREV, VR_ACT_INVENTORY_NEXT, VR_ACT_SCREENSHOT, VR_ACT_CONSOLE
+	VR_ACT_INVENTORY_PREV, VR_ACT_INVENTORY_NEXT, /* VR_ACT_SCREENSHOT, */ VR_ACT_CONSOLE
 };
 // The menu entry showing `action` (the first entry -- None -- for anything not offered).
 static int vr_action_menu_index(const int* menu, int count, int action)
@@ -1993,12 +1995,17 @@ static void vr_experimental_dialog(void *arg)
 	table->dual_add(wrist_hud_w->label("Wrist HUD"), d);
 	table->dual_add(wrist_hud_w, d);
 
+	w_toggle *tracers_w = new w_toggle(vr->tracers != 0);
+	table->dual_add(tracers_w->label("Tracers"), d);
+	table->dual_add(tracers_w, d);
+
 	placer->add(table, true);
 	placer->add(new w_spacer(), true);
 	placer->dual_add(new w_static_text("VR Weapon Handling: the face buttons opposite Action / Use release each"), d);
 	placer->dual_add(new w_static_text("hand's magazine; Weapon Select: hold the other one, twist that wrist."), d);
 	placer->dual_add(new w_static_text("Wrist HUD: health, oxygen and radar on your weapon hand's wrist; the"), d);
 	placer->dual_add(new w_static_text("weapon panel and the map on the other. Turn a wrist to you to read it."), d);
+	placer->dual_add(new w_static_text("Tracers: glowing streaks behind your bullets."), d);
 	placer->add(new w_spacer(), true);
 
 	horizontal_placer *button_placer = new horizontal_placer;
@@ -2013,6 +2020,7 @@ static void vr_experimental_dialog(void *arg)
 		vr->experimentalWeapons = phys_weapons_w->get_selection() ? 1 : 0;
 		vr->weaponSelectMode    = weapon_select_w->get_selection() ? 1 : 0;
 		vr->wristHud            = wrist_hud_w->get_selection() ? 1 : 0;
+		vr->tracers             = tracers_w->get_selection() ? 1 : 0;
 		write_preferences();
 	}
 }
@@ -5011,6 +5019,7 @@ InfoTree vr_preferences_tree()
 	root.put_attr("physical_weapons", vr->experimentalWeapons);
 	root.put_attr("weapon_select_mode", vr->weaponSelectMode);
 	root.put_attr("wrist_hud", vr->wristHud);
+	root.put_attr("tracers", vr->tracers);
 	// Wrist HUD placement tuned in-headset (only where it differs from the built-in default).
 	for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i)
 	{
@@ -6193,6 +6202,7 @@ void parse_vr_preferences(InfoTree root, std::string version)
 	root.read_attr("physical_weapons", vr->experimentalWeapons);
 	root.read_attr("weapon_select_mode", vr->weaponSelectMode);
 	root.read_attr("wrist_hud", vr->wristHud);
+	root.read_attr("tracers", vr->tracers);
 	for (int i = 0; i < VR_WRIST_TUNE_COUNT; ++i)
 	{
 		vr_wrist_tune_t d;

@@ -160,9 +160,18 @@ cycling had never been disabled in this mode.
   Infinity's non-SMG attach overrides) so the defaults show; backups in the session scratchpad.
   Then (same day) Daniel's Infinity tweak became the default everywhere: ammo pouches (averaged into a
   mirror pair, ±0.096 m) and the rifle's front_center in all three games, the SMG's left_thigh in Infinity.
-  IDEA (asked 2026-10-20, not built): TRACERS for pistol / rifle primary / SMG / shotgun -- those bullets
-  are real, invisible projectiles (~85 m/s, 1 WU a tick), so a render-only streak per live bullet
-  (interpolated positions exist) is feasible; it must start at the muzzle, since shots leave the head.
+  2026-10-20 TRACERS (deployed, awaiting confirm): `<vr_tracer name every length width r g b trigger>`.
+  weapons.cpp tells `VR_TracerFired` about each of the LOCAL player's shots; projectiles.cpp tells
+  `VR_TracerProjectileEnded` where it stopped (hit point, else last position) -- display only. The
+  renderer (`render_vr_tracers`, world pass, depth-tested, additive) draws a core + glow ribbon whose
+  head runs on the clock (capped a tick past the game's bullet) and stops at the hit; the tail runs into
+  it. Starts at the muzzle of the hand pointing most along the shot, blending onto the true path over
+  4 m. Defaults: pistol every round, rifle primary + SMG every 2nd, shotgun every 3rd pellet; warm amber.
+  Tuning (Daniel): thicker (2.5 / 2 cm), min on-screen width + round head glow (end-on visibility), longer
+  (5 m; rifle 10 m; shotgun 3 m), head glow halved. Experimental pref "Tracers" (default off). Still too
+  slow at the bullets' ~85 m/s, so (2026-10-21) `speed=` CHEAT: at the shot a translate_projectile PREFLIGHT
+  trace (no side effects / no global_random) finds the hit; the streak races there at that speed and ends,
+  ignoring the real bullet. Rifle speed="500".
   BINDINGS (2026-10-20, final after trying a two-column set and Prev/Next relabelling -- both hands need a
   release): VR weapon handling FIXES the face buttons around Action / Use: Use's button keeps Use, the
   same button on the other controller (A<->X, B<->Y) is the WEAPON WHEEL (weapon select on; else its own

@@ -661,6 +661,9 @@ struct vr_weapon_pose
 	float right[3], up[3], fwd[3];    // orthonormal basis, world space
 };
 static vr_weapon_pose s_vrWeaponPose[2];   // indexed by hand (0 = right, 1 = left)
+// Where the gun in each hand ends: the front of its model's barrel, world units, as last drawn (tracers).
+static float    s_vrMuzzleWorld[2][3];
+static uint32_t s_vrMuzzleFrame[2] = { ~0u, ~0u };
 
 // ---- VR physical weapons: holster <-> hand swing ------------------------------------------------------
 // Drawing a weapon, it flies from its holster into the hand over kWeaponSwingMs; letting go, it flies back.
@@ -3786,6 +3789,42 @@ static const vr_model_parts& vr_get_model_parts(const OGL_ModelData* mdl)
 	return cache[mdl].second;
 }
 
+// The end of a gun model's barrel, in model units: the middle of whatever sits in its front 1.5 cm (model
+// +z = forward), from the gun itself (not its magazine or rounds). For guns with no <vr_muzzle>.
+static bool vr_model_muzzle_local(OGL_ModelData* mdl, float out[3])
+{
+	static std::map<const OGL_ModelData*, std::pair<bool, std::array<float, 3> > > cache;
+	static int cacheGen = -1;
+	if (cacheGen != g_ogl_model_generation) { cache.clear(); cacheGen = g_ogl_model_generation; }
+	auto it = cache.find(mdl);
+	if (it == cache.end()) {
+		Model3D& M = mdl->Model;
+		const size_t nv = M.Positions.size() / 3;
+		const GLfloat* pos = M.MD3Positions.size() >= nv * 3 && nv ? M.MD3Positions.data() : M.Positions.data();
+		std::vector<char> use(nv, 0);
+		const vr_model_parts& p = vr_get_model_parts(mdl);
+		if (p.any)
+			for (size_t r = 0; r < p.gunF.size(); ++r)
+				for (int i = p.gunF[r]; i < p.gunF[r] + p.gunC[r] && i < (int)M.VertIndices.size(); ++i)
+					use[M.VertIndices[i]] = 1;
+		else
+			std::fill(use.begin(), use.end(), 1);
+		float zMax = -1e30f;
+		for (size_t v = 0; v < nv; ++v) if (use[v]) zMax = std::max(zMax, pos[3 * v + 2]);
+		const float eps = 0.015f * 512.f;   // model units are 1/512 m (kWpnScaleRefW)
+		float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
+		for (size_t v = 0; v < nv; ++v) {
+			if (!use[v] || pos[3 * v + 2] < zMax - eps) continue;
+			for (int k = 0; k < 2; ++k) { lo[k] = std::min(lo[k], pos[3 * v + k]); hi[k] = std::max(hi[k], pos[3 * v + k]); }
+		}
+		const bool ok = zMax > -1e29f && lo[0] <= hi[0];
+		it = cache.emplace(mdl, std::make_pair(ok, std::array<float, 3>{ { 0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), zMax } })).first;
+	}
+	if (!it->second.first) return false;
+	for (int k = 0; k < 3; ++k) out[k] = it->second.second[k];
+	return true;
+}
+
 // The slices to draw: the gun body, either magazine, and the top `bullets` rounds (0..3).
 static void vr_part_ranges(const vr_model_parts& p, bool gun, bool mag0, bool mag1, int bullets,
                            std::vector<int>& F, std::vector<int>& C)
@@ -4222,7 +4261,7 @@ static bool vr_hand_pose_on_mag(float W, int hand, const float cp[3], const floa
 	return true;
 }
 
-static const bool kVRSupportDiag = true;   // TEMP: VRSUPPORT log lines (see vr_hand_pose_on_gun)
+static const bool kVRSupportDiag = false;  // VRSUPPORT log lines (see vr_hand_pose_on_gun); off for release
 
 // Steadying: where the support hand took hold of the gun, kept in the gun's own frame.
 static bool  s_steadyValid[2] = { false, false };
@@ -5218,6 +5257,192 @@ static void render_vr_magwell_tuner(view_data* view)
 	(void)view;
 }
 
+// ---- VR tracers (<vr_tracer>, vr_weapons.h) ----------------------------------------------------------
+// A glowing streak behind each of our tracer rounds: a thin bright core in a wider faint glow, fading to
+// nothing at the tail. Shots leave the HEAD (vr-shot-origin), so the streak starts at the gun's muzzle and
+// blends onto the bullet's true path over its first kTracerBlendM. Its head runs on the clock (smooth at
+// any frame rate, never more than a tick past where the game has the bullet) and stops where the bullet
+// hit; the tail then runs into the hit and it is gone. Display only.
+static const float kTracerBlendM = 4.f;
+// Seen end-on (shooting straight ahead) a streak is a sliver, so (Daniel, 2026-10-20): it never gets thinner
+// on screen than these angles (half-width, radians), and its head carries a round glow that reads from any
+// side -- a tracer seen from behind is a receding spark.
+static const float kTracerMinGlowRad = 0.004f, kTracerMinCoreRad = 0.0012f;
+static const float kTracerHeadScale  = 0.8f;     // head glow radius, x the streak's half-width
+// Seen from behind the gun (aiming down the sights) a tracer is end-on: just its head, going away. So the
+// head never shrinks below this angular radius, and flashes where it hits.
+static const float kTracerMinHeadRad = 0.006f, kTracerFlashMs = 150.f, kTracerFlashScale = 1.8f;
+
+static void vr_update_tracers(float W)
+{
+	std::vector<vr_tracer>& tr = VR_Tracers();
+	const uint64_t now  = machine_tick_count();
+	const int32    tick = dynamic_world->tick_count;
+	const float msPerTick = 1000.f / float(TICKS_PER_SECOND);
+	for (size_t i = 0; i < tr.size(); ) {
+		vr_tracer& t = tr[i];
+		if (tick < t.spawnTick || now - t.spawnMs > 5000) { tr.erase(tr.begin() + i); continue; }   // new level / stale
+		if (!t.placed) {
+			// The gun it came from: the hand pointing most along the shot.
+			t.placed = true;
+			int hand = -1; float best = 0.5f;
+			for (int h = 0; h < 2; ++h) {
+				const vr_weapon_pose& wp = s_vrWeaponPose[h];
+				if (!wp.valid) continue;
+				const float d = wp.fwd[0]*t.dir[0] + wp.fwd[1]*t.dir[1] + wp.fwd[2]*t.dir[2];
+				if (d > best) { best = d; hand = h; }
+			}
+			if (hand >= 0) {
+				const vr_weapon_pose& wp = s_vrWeaponPose[hand];
+				const vr_attach_point* muz = VR_GetAttachPoint(wp.weapon_type, VR_ATTACH_MUZZLE);
+				float m[3];
+				if (muz && muz->defined) vr_weapon_local_to_world(wp, W, muz->x, muz->y, muz->z, m);
+				else if (s_vrFrameNo - s_vrMuzzleFrame[hand] <= 2)   // the barrel's end, as last drawn
+					for (int k = 0; k < 3; ++k) m[k] = s_vrMuzzleWorld[hand][k];
+				else for (int k = 0; k < 3; ++k) m[k] = wp.anchor[k] + wp.fwd[k] * 0.25f * W;
+				for (int k = 0; k < 3; ++k) t.muzzleOff[k] = m[k] - t.origin[k];
+			}
+		}
+		const float sTime = t.speed * float(now - t.spawnMs) / msPerTick;
+		float head = std::min(sTime, t.speed * float(tick - t.spawnTick + 1));
+		float tail = std::max(0.f, sTime - t.style.length * W);
+		t.flash = -1.f;
+		if (t.ended) {
+			// Once the head arrives it flashes where it hit, fading over kTracerFlashMs.
+			const float age = sTime >= t.endDist ? (sTime - t.endDist) / t.speed * msPerTick : -1.f;
+			if (age >= 0.f) t.flash = 1.f - age / kTracerFlashMs;
+			if (tail >= t.endDist && t.flash <= 0.f) { tr.erase(tr.begin() + i); continue; }
+			head = std::min(head, t.endDist);
+		}
+		t.sHead = head;
+		t.sTail = std::min(tail, head);
+		++i;
+	}
+}
+
+static void render_vr_tracers(view_data* view)
+{
+	std::vector<vr_tracer>& tr = VR_Tracers();
+	if (tr.empty()) return;
+	const float W = (float)VR_Settings()->worldScaleWUM;
+	static uint32_t s_frame = ~0u;
+	if (s_frame != s_vrFrameNo) { s_frame = s_vrFrameNo; vr_update_tracers(W); }   // once per frame
+	if (tr.empty()) return;
+
+	float cam[3] = { (float)view->origin.x, (float)view->origin.y, (float)view->origin.z };
+	{
+		float rcx, rcy, rcz;
+		if (VR_GetRenderCamera(&rcx, &rcy, &rcz)) { cam[0] = rcx; cam[1] = rcy; cam[2] = rcz + VR_GetEyeZOffset(); }
+	}
+	std::vector<GLfloat> pos, col;
+	const int kSegs = 8;
+	for (const vr_tracer& t : tr) {
+		if (t.sHead - t.sTail < 1.f && t.flash <= 0.f) continue;
+		const float blend = kTracerBlendM * W;
+		// A fast (cheated) tracer runs straight from the muzzle to the predicted hit: the true path starts at the
+		// eyes, so aimed straight ahead it is seen end-on -- a dot -- while the muzzle's line is seen from below.
+		const bool straight = t.style.speed > 0.f && t.ended && t.endDist > 1.f;
+		auto at = [&](float s, float o[3]) {
+			if (straight) {
+				const float f = s / t.endDist;
+				for (int k = 0; k < 3; ++k)
+					o[k] = t.origin[k] + t.muzzleOff[k] + (t.dir[k] * t.endDist - t.muzzleOff[k]) * f;
+				return;
+			}
+			const float f = s < blend ? 1.f - s / blend : 0.f;
+			for (int k = 0; k < 3; ++k) o[k] = t.origin[k] + t.dir[k] * s + t.muzzleOff[k] * f;
+		};
+		float P[kSegs + 1][3], side[kSegs + 1][3];
+		for (int i = 0; i <= kSegs; ++i) at(t.sTail + (t.sHead - t.sTail) * i / kSegs, P[i]);
+		for (int i = 0; i <= kSegs; ++i) {
+			const int a = i < kSegs ? i : i - 1;
+			const float T[3] = { P[a+1][0]-P[a][0], P[a+1][1]-P[a][1], P[a+1][2]-P[a][2] };
+			const float v[3] = { P[i][0]-cam[0], P[i][1]-cam[1], P[i][2]-cam[2] };
+			float s[3] = { T[1]*v[2]-T[2]*v[1], T[2]*v[0]-T[0]*v[2], T[0]*v[1]-T[1]*v[0] };
+			const float n = sqrtf(s[0]*s[0] + s[1]*s[1] + s[2]*s[2]);
+			for (int k = 0; k < 3; ++k) side[i][k] = n > 1e-4f ? s[k] / n : 0.f;
+		}
+		// glow, then core: half-width (world units), colour, peak alpha
+		const float hw = 0.5f * t.style.width * W;
+		const float c[3] = { t.style.r, t.style.g, t.style.b };
+		const float white[3] = { 0.6f + 0.4f*c[0], 0.6f + 0.4f*c[1], 0.6f + 0.4f*c[2] };
+		float dist[kSegs + 1];
+		for (int i = 0; i <= kSegs; ++i)
+			dist[i] = sqrtf((P[i][0]-cam[0])*(P[i][0]-cam[0]) + (P[i][1]-cam[1])*(P[i][1]-cam[1]) + (P[i][2]-cam[2])*(P[i][2]-cam[2]));
+		struct pass { float hw; float minRad; const float* rgb; float a; } passes[2] = {
+			{ hw, kTracerMinGlowRad, c, 0.35f }, { hw * 0.3f, kTracerMinCoreRad, white, 1.f } };
+		for (const pass& ps : passes) {
+			for (int i = 0; i < kSegs; ++i) {
+				const float a0 = ps.a * float(i) / kSegs, a1 = ps.a * float(i + 1) / kSegs;   // tail 0 -> head 1
+				const float w0 = std::max(ps.hw, dist[i] * ps.minRad), w1 = std::max(ps.hw, dist[i+1] * ps.minRad);
+				float q[4][3];
+				for (int k = 0; k < 3; ++k) {
+					q[0][k] = P[i][k]   - side[i][k]   * w0;
+					q[1][k] = P[i][k]   + side[i][k]   * w0;
+					q[2][k] = P[i+1][k] + side[i+1][k] * w1;
+					q[3][k] = P[i+1][k] - side[i+1][k] * w1;
+				}
+				const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+				for (int j : idx) {
+					pos.insert(pos.end(), q[j], q[j] + 3);
+					const float a = (j < 2) ? a0 : a1;
+					col.push_back(ps.rgb[0]); col.push_back(ps.rgb[1]); col.push_back(ps.rgb[2]); col.push_back(a);
+				}
+			}
+		}
+		// The head: a round glow facing the eye, bright white-hot centre fading to clear at the rim.
+		{
+			const float* H = P[kSegs];
+			const float hd = dist[kSegs];
+			if (hd > 1e-3f) {
+				const float vz[3] = { (H[0]-cam[0])/hd, (H[1]-cam[1])/hd, (H[2]-cam[2])/hd };
+				float ax[3] = { -vz[1], vz[0], 0.f };              // any two axes across the line of sight
+				float al = sqrtf(ax[0]*ax[0] + ax[1]*ax[1]);
+				if (al < 1e-3f) { ax[0] = 1.f; ax[1] = 0.f; al = 1.f; }
+				ax[0] /= al; ax[1] /= al;
+				const float ay[3] = { vz[1]*ax[2]-vz[2]*ax[1], vz[2]*ax[0]-vz[0]*ax[2], vz[0]*ax[1]-vz[1]*ax[0] };
+				const float flash = t.flash >= 0.f ? t.flash : 1.f;
+				const float R = std::max(hw * kTracerHeadScale, hd * kTracerMinHeadRad) *
+				                (t.flash >= 0.f ? kTracerFlashScale : 1.f);
+				const int kRim = 10;
+				for (int i = 0; i < kRim; ++i) {
+					const float t0 = 6.2831853f * i / kRim, t1 = 6.2831853f * (i + 1) / kRim;
+					float r0[3], r1[3];
+					for (int k = 0; k < 3; ++k) {
+						r0[k] = H[k] + R * (cosf(t0) * ax[k] + sinf(t0) * ay[k]);
+						r1[k] = H[k] + R * (cosf(t1) * ax[k] + sinf(t1) * ay[k]);
+					}
+					pos.insert(pos.end(), H, H + 3); pos.insert(pos.end(), r0, r0 + 3); pos.insert(pos.end(), r1, r1 + 3);
+					const float cc[3][4] = { { white[0], white[1], white[2], 0.9f * flash },
+					                         { c[0], c[1], c[2], 0.f }, { c[0], c[1], c[2], 0.f } };
+					for (int j = 0; j < 3; ++j) col.insert(col.end(), cc[j], cc[j] + 4);
+				}
+			}
+		}
+	}
+	if (pos.empty()) return;
+
+	const GLboolean cull = glIsEnabled(GL_CULL_FACE);
+	glUseProgram(0);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_CULL_FACE);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glEnable(GL_DEPTH_TEST);      // behind walls stays behind walls
+	glDepthMask(GL_FALSE);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE);   // light: adds
+	glColor4f(1.f, 1.f, 1.f, 1.f);
+	glVertexPointer(3, GL_FLOAT, 0, pos.data());
+	glColorPointer(4, GL_FLOAT, 0, col.data());
+	glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(pos.size() / 3));
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDepthMask(GL_TRUE);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	if (cull) glEnable(GL_CULL_FACE);
+}
+
 // ---- VR physical weapons: attach-point gizmos --------------------------------------------------
 // Aleph One's model loader has no MD3 tag support, so every point where a hand, a magazine or a
 // muzzle meets a weapon must be authored by hand in MML (see docs/VR_PHYSICAL_WEAPONS.md). This
@@ -6168,6 +6393,14 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 		s_cachedPartF = gunParts ? gunPartF : std::vector<int>();
 		s_cachedPartC = gunParts ? gunPartC : std::vector<int>();
 		if (renderedAs3D) {
+			float ml[3];
+			if (vr_model_muzzle_local(weaponMdl, ml)) {
+				float M[16];
+				OGL_VRWeaponModelMatrix(rect, cwx, cwy, cwz_slid, wrx, wup_mdl, wfwd_mdl, M);
+				for (int k = 0; k < 3; ++k)
+					s_vrMuzzleWorld[hand][k] = M[k] * ml[0] + M[4 + k] * ml[1] + M[8 + k] * ml[2] + M[12 + k];
+				s_vrMuzzleFrame[hand] = s_vrFrameNo;
+			}
 			for (size_t mi = 1; allModels && mi < allModels->size(); mi++) {
 				OGL_ModelData* ovl = &(*allModels)[mi];
 				if (ovl->SpecificFrame >= 0 && ovl->SpecificFrame != display_data.Frame)
@@ -6614,6 +6847,7 @@ void render_view(
 						if (eye == 0) { ++s_vrFrameNo; vr_update_torso();vr_update_attach_tuner(); vr_update_magwell_tuner(); vr_update_wrist_tuner(); vr_update_holster_grabs(view); vr_update_magazine_seating(view); vr_update_spin_reload(); }
 						render_vr_holstered_weapons(view);
 						render_vr_hand_visuals(view);   // fists, pouch ammo, mag in hand, magwell ring
+						render_vr_tracers(view);        // <vr_tracer> bullet streaks
 						vr_publish_wrist_anchors(view);  // the wrist HUD rides the drawn hands
 						render_vr_attach_gizmos(view);   // physical-weapon attach-point debug overlay
 						render_vr_magwell_tuner(view);   // magwell tuning mode overlay

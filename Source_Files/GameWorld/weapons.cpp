@@ -2817,10 +2817,13 @@ static void fire_weapon(
 					(ProjectileIsGuided(trigger_definition->projectile_type) ?
 						find_closest_appropriate_target(player->monster_index,false) :
 						NONE) : NONE;
-				new_projectile(&origin, origin_polygon, &_vector,
+				const short projectile_index = new_projectile(&origin, origin_polygon, &_vector,
 					vr_theta_error+flailing_bonus,
 					trigger_definition->projectile_type,
 					player->monster_index, _monster_marine, Target, damage_modifier);
+				// VR tracers (<vr_tracer>): display only, our own shots
+				if (player_index == local_player_index)
+					VR_TracerFired(player_weapons->current_weapon, which_trigger, projectile_index);
 					// player->monster_index, _monster_marine, NONE, damage_modifier);
 			}
 		}

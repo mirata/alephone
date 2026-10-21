@@ -121,6 +121,8 @@ typedef struct {
 	int   wristHud;         // 1 = WRIST HUD (Experimental prefs): the HUD's vitals panel (health, oxygen, radar)
 	                        //     rides the dominant wrist, its weapon panel and the map the other one, as
 	                        //     hand-projected holograms; the head-locked HUD drops those panels.
+	int   tracers;          // 1 = TRACERS (Experimental prefs): glowing streaks behind your own bullets, per
+	                        //     weapon as the scenario's <vr_tracer> MML sets them. Display only.
 	int   showAttachGizmos; // 1 = draw physical-weapon attach-point gizmos + enable the in-headset tuner
 	                        //     (docs/VR_PHYSICAL_WEAPONS.md). CODE-ONLY authoring aid: no preference,
 	                        //     not persisted, and only active while experimentalWeapons is on -- flip

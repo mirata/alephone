@@ -135,6 +135,7 @@ enum /* things the projectile can hit in detonate_projectile() */
 
 /* import projectile definition structures, constants and globals */
 #include "projectile_definitions.h"
+#include "vr_weapons.h"   // VR tracers: told where a bullet stops (display only)
 
 /* if copy-protection fails, these are replaced externally with the rocket and the rifle bullet, respectively */
 short alien_projectile_override= NONE;
@@ -164,6 +165,11 @@ projectile_data *get_projectile_data(
 	vassert(SLOT_IS_USED(projectile), csprintf(temporary, "projectile index #%d (%p) is unused", projectile_index, (void*)projectile));
 	
 	return projectile;
+}
+
+world_distance get_projectile_type_speed(short type)
+{
+	return get_projectile_definition(type)->speed;
 }
 
 // LP change: moved down here to use the projectile definitions
@@ -532,6 +538,7 @@ void move_projectiles(
 									// LP addition: don't remove a projectile that will hit media and continue (PMB flag)
 									else if (!will_go_through)
 									{
+										VR_TracerProjectileEnded(projectile_index, &new_location);   // where it hit
 										remove_projectile(projectile_index);
 									}
 								}
@@ -592,6 +599,7 @@ void remove_projectile(
 	short projectile_index)
 {
 	struct projectile_data *projectile= get_projectile_data(projectile_index);
+	VR_TracerProjectileEnded(projectile_index, &get_object_data(projectile->object_index)->location);
 	L_Invalidate_Projectile(projectile_index);
 	remove_map_object(projectile->object_index);
 	MARK_SLOT_AS_FREE(projectile);

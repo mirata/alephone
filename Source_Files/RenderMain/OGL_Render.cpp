@@ -3462,6 +3462,25 @@ void OGL_VRWeaponModelMatrix(const rectangle_definition& RR, float cwx, float cw
     for (int k = 0; k < 16; ++k) out[k] = m[k];
 }
 
+// Whether a skin has see-through texels (scope glass) -- from the image itself, since a skin without an
+// opacity setting still blends whatever alpha its image has. Fully clear texels don't count (cut-outs).
+static bool vr_skin_see_through(OGL_SkinData* skin)
+{
+    static std::map<const uint32*, bool> cache;   // keyed by the decoded pixels: a reloaded skin rechecks
+    const ImageDescriptor& img = skin->NormalImg;
+    if (!img.IsPresent() || img.GetFormat() != ImageDescriptor::RGBA8) return false;
+    auto it = cache.find(img.GetBuffer());
+    if (it != cache.end()) return it->second;
+    const uint8* px = (const uint8*)img.GetBuffer();
+    bool any = false;
+    for (int i = 0, n = img.GetNumPixels(); i < n && !any; ++i) {
+        const uint8 a = px[4 * i + 3];
+        any = a >= 8 && a <= 240;
+    }
+    cache[img.GetBuffer()] = any;
+    return any;
+}
+
 bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short CLUT,
     OGL_ModelData* ModelPtr,
     float cwx, float cwy, float cwz,
@@ -3509,17 +3528,6 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
     const bool flip3D = !RR.flip_horizontal;
     const float sx = flip3D ? -1.0f : 1.0f;
 
-    if (ModelPtr->Sidedness < 0) {
-        glEnable(GL_CULL_FACE);
-        glFrontFace(flip3D ? GL_CW : GL_CCW);
-    } else if (ModelPtr->Sidedness == 0) {
-        glDisable(GL_CULL_FACE);
-    } else if (flip3D) {
-        // Sidedness > 0: culling is already enabled (inherits GL_CW front); flip to GL_CCW so the
-        // det-sign change from mirroring doesn't invert which faces are visible.
-        glFrontFace(GL_CCW);
-    }
-
     // Controller model→world matrix (column-major for GL).
     // Columns: right (wrx), up (wup), forward (wfwd), translation.
     // The model's vertices are pre-scaled to fixed WORLD UNITS, so its apparent (metric) size is modelWU/W.
@@ -3536,6 +3544,23 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
         cwx,           cwy,           cwz,            1.0f
     };
     if (s_vrUseMatrix) for (int k = 0; k < 16; ++k) m[k] = s_vrMatrix[k];
+    // Which way round the faces are follows the matrix actually used: the gun's own has a negative
+    // determinant exactly when mirrored (its up = fwd x right), but a placement matrix (a magazine lying
+    // on the floor) can be either, and judging it by the gun's mirroring culled its outside away.
+    const bool cullFlip = s_vrUseMatrix
+        ? (m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5])) < 0.f
+        : flip3D;
+    if (ModelPtr->Sidedness < 0) {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(cullFlip ? GL_CW : GL_CCW);
+    } else if (ModelPtr->Sidedness == 0) {
+        glDisable(GL_CULL_FACE);
+    } else if (cullFlip) {
+        // Sidedness > 0: culling is already enabled (inherits GL_CW front); flip to GL_CCW so the
+        // det-sign change from mirroring doesn't invert which faces are visible.
+        glFrontFace(GL_CCW);
+    }
+
 
     if (ModelPtr->Model.MD3NumFrames > 0)
         ModelPtr->Model.FindPositions_MD3Frame(md3Frame, md3Mix, md3NextFrame);
@@ -3583,11 +3608,28 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
-        a1ffDrawMorphMeshRanges(ModelPtr->VR_PosVBO, ModelPtr->VR_TexVBO, ModelPtr->VR_IBO,
-            ModelPtr->VR_NumVerts, ModelPtr->VR_NumIndices, fA, fB, mixv, ShaderData.Color,
-            mode, staticTime,
-            s_vrPartFirst.empty() ? nullptr : s_vrPartFirst.data(),
-            s_vrPartCount.empty() ? nullptr : s_vrPartCount.data(), (int)s_vrPartFirst.size());
+        auto draw = [&]() {
+            a1ffDrawMorphMeshRanges(ModelPtr->VR_PosVBO, ModelPtr->VR_TexVBO, ModelPtr->VR_IBO,
+                ModelPtr->VR_NumVerts, ModelPtr->VR_NumIndices, fA, fB, mixv, ShaderData.Color,
+                mode, staticTime,
+                s_vrPartFirst.empty() ? nullptr : s_vrPartFirst.data(),
+                s_vrPartCount.empty() ? nullptr : s_vrPartCount.data(), (int)s_vrPartFirst.size());
+        };
+        if (!vrGhost && mode == 0 && vr_skin_see_through(SkinPtr)) {
+            // A skin with see-through texels (scope glass): solid texels first, writing depth, then the
+            // see-through ones blended over them without writing depth -- so glass drawn before the parts
+            // behind it no longer hides them, whatever order the surfaces sit in the model.
+            a1ffSetMorphAlphaPass(1, 0.95f);
+            draw();
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            a1ffSetMorphAlphaPass(2, 0.95f);
+            draw();
+            a1ffSetMorphAlphaPass(0, 0.95f);
+            glDepthMask(GL_TRUE);
+        } else
+            draw();
         glUseProgram(0);
     } else
 #endif
@@ -3610,7 +3652,7 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
     if (ModelPtr->Sidedness <= 0) {
         glEnable(GL_CULL_FACE);
         glFrontFace(GL_CW);
-    } else if (flip3D) {
+    } else if (cullFlip) {
         glFrontFace(GL_CW);  // restore from the CCW we set above
     }
 

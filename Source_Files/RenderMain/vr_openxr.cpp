@@ -821,6 +821,7 @@ namespace {
 		/* experimentalWeapons */ 0,  // physical weapons: opt-in, off by default
 		/* weaponSelectMode */ 0,     // weapon select (Experimental prefs): opt-in
 		/* wristHud         */ 0,     // wrist HUD (Experimental prefs): opt-in
+		/* tracers          */ 0,     // tracers (Experimental prefs): opt-in
 		/* showAttachGizmos */ 0,     // attach-point gizmos + tuner: CODE-ONLY, flip to 1 to author
 		/* buttonAction     */ {      // default button map (matches the old hardcoded stopgap)
 			VR_ACT_ACTION_USE,       //   A          -> Action / Use

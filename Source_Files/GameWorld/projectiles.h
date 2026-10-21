@@ -177,6 +177,7 @@ uint16 translate_projectile(short type, world_point3d *old_location, short old_p
 void move_projectiles(void); /* assumes ∂t==1 tick */
 
 void remove_projectile(short projectile_index);
+world_distance get_projectile_type_speed(short type);   // world units per tick (VR tracers)
 void remove_all_projectiles(void);
 
 void orphan_projectiles(short monster_index);

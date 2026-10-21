@@ -3,6 +3,7 @@
 #include "InfoTree.h"
 #include <string>
 #include <vector>
+#include <cstdint>
 
 // MML tag: <vr_weapons> — VR-only weapon customizations.
 // Contains <left_handed_weapon>, <vr_casing>, and <vr_spread> entries.
@@ -355,6 +356,45 @@ std::vector<vr_attach_override> VR_GetAttachOverrides(void);
 int  VR_AttachTypeFromLabel(const char* label);   // "vr_magwell" etc -> VR_ATTACH_*, -1 if unknown
 const char* VR_AttachTypeLabel(int which);
 short VR_WeaponFromMMLName(const char* name);     // NONE if unknown
+
+// ---- Tracers: <vr_tracer name="pistol" every="1" length="1.5" width="0.012" r="1" g="0.78" b="0.4"
+// trigger="primary|secondary|both" speed="0"/>. A glowing streak behind the LOCAL player's bullets from that weapon
+// (every Nth round, `length` metres long, `width` metres wide), drawn from the gun's muzzle and blending onto
+// the bullet's true path (shots leave the head). Display only: the game reports when a bullet is fired
+// (weapons.cpp) and where it stops (projectiles.cpp); nothing here feeds back into the simulation.
+// speed (m/s, 0 = the bullet's own): a CHEAT for weapons whose bullets are too slow to look like tracers
+// (Daniel, 2026-10-21) -- at the shot, a check-only trace (translate_projectile preflight: walls, floors,
+// monsters; no side effects, no random numbers) finds where it will hit, and the streak races there at this
+// speed and stops, ahead of the real (unseen) bullet.
+struct world_point3d;
+struct vr_tracer_style
+{
+	int   every    = 1;
+	float length   = 1.5f;     // metres
+	float width    = 0.012f;   // metres
+	float r = 1.f, g = 0.78f, b = 0.4f;
+	int   triggers = 3;        // bit 0 = primary, bit 1 = secondary
+	float speed    = 0.f;      // m/s; 0 = follow the real bullet
+};
+struct vr_tracer
+{
+	short    projectile;            // the projectile slot (while not ended)
+	short    weapon;
+	float    origin[3], dir[3];     // where the shot left (world units) and its unit direction
+	float    speed;                 // world units per tick
+	int32_t  spawnTick;
+	uint64_t spawnMs;
+	bool     ended;                 // the bullet has stopped...
+	float    endDist;               // ...this far along dir (world units)
+	bool     placed;                // muzzle offset worked out (renderer, first frame)
+	float    muzzleOff[3];          // muzzle - origin, blended out along the first metres
+	float    sHead, sTail;          // this frame's streak, along dir (renderer)
+	float    flash;                 // < 0 in flight; then the hit flash fading 1 -> 0 (renderer)
+	vr_tracer_style style;
+};
+void VR_TracerFired(short weapon_type, short trigger, short projectile_index);
+void VR_TracerProjectileEnded(short projectile_index, const world_point3d* at);
+std::vector<vr_tracer>& VR_Tracers(void);
 
 // Serialise the CURRENT in-memory attach-point / holster-anchor state back out as a <vr_weapons>
 // MML block, so the live tuner can dump tuned values straight into vr_weapons.mml.

@@ -9,6 +9,8 @@
 #include "FileHandler.h"
 #include "ReplacementSounds.h"   // ExternalSoundHeader: decode a sound file
 #include "OpenALManager.h"
+#include "projectiles.h"
+#include "csmisc.h"      // machine_tick_count
 #include <set>
 #include <map>
 #include <string>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <array>
 #include <cmath>
+#include <algorithm>
 
 static const std::map<std::string, short> kWeaponNames = {
 	{"fist",             _weapon_fist},
@@ -228,6 +231,71 @@ bool VR_PlayMagSound(short weapon_type, int well, int event)
 	return true;
 }
 
+// ---- tracers (vr_weapons.h) ----
+static std::map<short, vr_tracer_style> s_tracerStyles;
+static std::map<short, unsigned>        s_tracerRounds;   // rounds fired per weapon, for `every`
+static std::vector<vr_tracer>           s_tracers;
+
+std::vector<vr_tracer>& VR_Tracers(void) { return s_tracers; }
+
+void VR_TracerFired(short weapon_type, short trigger, short projectile_index)
+{
+	if (!VR_IsActive() || !VR_Settings()->tracers || projectile_index == NONE) return;
+	auto it = s_tracerStyles.find(weapon_type);
+	if (it == s_tracerStyles.end()) return;
+	const vr_tracer_style& st = it->second;
+	if (!(st.triggers & (trigger == 0 ? 1 : 2))) return;
+	if (s_tracerRounds[weapon_type]++ % (unsigned)st.every != 0) return;
+
+	const projectile_data* p = get_projectile_data(projectile_index);
+	const object_data* o = get_object_data(p->object_index);
+	vr_tracer t = {};
+	t.projectile = projectile_index;
+	t.weapon     = weapon_type;
+	t.origin[0] = o->location.x; t.origin[1] = o->location.y; t.origin[2] = o->location.z;
+	const float k = 6.2831853f / float(NUMBER_OF_ANGLES);
+	const float th = float(o->facing) * k, ph = float(p->elevation) * k;   // as translate_point3d
+	t.dir[0] = cosf(ph) * cosf(th); t.dir[1] = cosf(ph) * sinf(th); t.dir[2] = sinf(ph);
+	t.speed     = float(get_projectile_type_speed(p->type));
+	if (st.speed > 0.f) {
+		// Race to where it will hit (vr_weapons.h): trace up to ~24 world units, kept inside the map's range.
+		float range = 24.f * WORLD_ONE;
+		for (int k = 0; k < 3; ++k) {
+			const float e = t.origin[k] + t.dir[k] * range;
+			if (e > 32000.f)  range = std::min(range, (32000.f - t.origin[k]) / t.dir[k]);
+			if (e < -32000.f) range = std::min(range, (-32000.f - t.origin[k]) / t.dir[k]);
+		}
+		world_point3d from = o->location, to;
+		to.x = (world_distance)(t.origin[0] + t.dir[0] * range);
+		to.y = (world_distance)(t.origin[1] + t.dir[1] * range);
+		to.z = (world_distance)(t.origin[2] + t.dir[2] * range);
+		short newPoly = NONE, obstruction = NONE, line = NONE;
+		translate_projectile(p->type, &from, o->polygon, &to, &newPoly, p->owner_index, &obstruction, &line,
+		                     true, NONE);
+		const float d[3] = { to.x - t.origin[0], to.y - t.origin[1], to.z - t.origin[2] };
+		const float along = d[0]*t.dir[0] + d[1]*t.dir[1] + d[2]*t.dir[2];
+		t.ended   = true;                       // the real bullet no longer matters to it
+		t.endDist = along > 0.f ? along : 0.f;
+		t.speed   = st.speed * (float)VR_Settings()->worldScaleWUM / float(TICKS_PER_SECOND);
+	}
+	t.spawnTick = dynamic_world->tick_count;
+	t.spawnMs   = machine_tick_count();
+	t.style     = st;
+	if (s_tracers.size() >= 256) s_tracers.erase(s_tracers.begin());
+	s_tracers.push_back(t);
+}
+
+void VR_TracerProjectileEnded(short projectile_index, const world_point3d* at)
+{
+	for (vr_tracer& t : s_tracers) {
+		if (t.ended || t.projectile != projectile_index) continue;
+		const float d[3] = { at->x - t.origin[0], at->y - t.origin[1], at->z - t.origin[2] };
+		const float along = d[0]*t.dir[0] + d[1]*t.dir[1] + d[2]*t.dir[2];
+		t.ended   = true;
+		t.endDist = along > 0.f ? along : 0.f;
+	}
+}
+
 void reset_mml_vr_weapons()
 {
 	s_magSounds.clear();
@@ -242,6 +310,7 @@ void reset_mml_vr_weapons()
 	s_magItems.clear();
 	s_spinReloadWeapons.clear();
 	s_directLoadWeapons.clear();
+	s_tracerStyles.clear();
 	reset_holsters();
 }
 
@@ -398,6 +467,22 @@ void parse_mml_vr_weapons(const InfoTree& root)
 	{
 		short index = resolve_weapon_index(child);
 		if (index >= 0) s_spinReloadWeapons.insert(index);
+	}
+	for (const InfoTree& child : root.children_named("vr_tracer"))
+	{
+		const short index = resolve_weapon_index(child);
+		if (index < 0) continue;
+		vr_tracer_style st;
+		child.read_attr("every",  st.every);
+		child.read_attr("length", st.length);
+		child.read_attr("width",  st.width);
+		child.read_attr("r", st.r); child.read_attr("g", st.g); child.read_attr("b", st.b);
+		child.read_attr("speed", st.speed);
+		std::string trig;
+		if (child.read_attr("trigger", trig))
+			st.triggers = trig == "primary" ? 1 : trig == "secondary" ? 2 : 3;
+		if (st.every < 1) st.every = 1;
+		s_tracerStyles[index] = st;
 	}
 	// ---- physical weapons: throw tuning ----------------------------------------------------
 	for (const InfoTree& child : root.children_named("vr_throw"))

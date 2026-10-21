@@ -830,7 +830,9 @@ void flushIndexed(GLenum mode, const std::vector<int>& verts) {
 // own attribute setup so it never depends on which engine program happens to be bound.
 GLuint g_morphProg = 0;
 GLint  mo_mvp = -1, mo_mix = -1, mo_color = -1, mo_tex = -1;
-GLint  mo_mode = -1, mo_staticTime = -1, mo_pixelH = -1;
+GLint  mo_mode = -1, mo_staticTime = -1, mo_pixelH = -1, mo_alphaPass = -1, mo_alphaCut = -1;
+int    g_morphAlphaPass = 0;
+float  g_morphAlphaCut  = 0.95f;
 
 void ensureMorph() {
     if (g_morphProg) return;
@@ -861,6 +863,8 @@ void ensureMorph() {
         "uniform int uMode;\n"
         "uniform float uStaticTime;\n"
         "uniform float uPixelHeight;\n"
+        "uniform int uAlphaPass;\n"
+        "uniform float uAlphaCut;\n"
         "out vec4 fragColor;\n"
         "highp float rnd(highp vec2 co){\n"
         "  highp float dt = dot(co, vec2(12.9898, 78.233));\n"
@@ -869,6 +873,8 @@ void ensureMorph() {
         "}\n"
         "void main() {\n"
         "  vec4 c = texture(uTex, vTex);\n"
+        "  if (uAlphaPass == 1 && c.a < uAlphaCut) discard;\n"
+        "  if (uAlphaPass == 2 && (c.a >= uAlphaCut || c.a < 0.004)) discard;\n"
         "  if (uMode == 2) {\n"
         "    highp float blockSize = max(round(uPixelHeight / 320.0), 1.0);\n"
         "    highp float moment = fract(uStaticTime / 10000.0);\n"
@@ -910,6 +916,8 @@ void ensureMorph() {
     mo_mode       = glGetUniformLocation(g_morphProg, "uMode");
     mo_staticTime = glGetUniformLocation(g_morphProg, "uStaticTime");
     mo_pixelH     = glGetUniformLocation(g_morphProg, "uPixelHeight");
+    mo_alphaPass  = glGetUniformLocation(g_morphProg, "uAlphaPass");
+    mo_alphaCut   = glGetUniformLocation(g_morphProg, "uAlphaCut");
     ensureBuffers();
 }
 
@@ -1045,6 +1053,8 @@ void a1ffDrawMorphMeshRanges(GLuint posVBO, GLuint texVBO, GLuint ibo,
                              int mode, float staticTime,
                              const int* rangeFirst, const int* rangeCount, int nRanges);
 
+void a1ffSetMorphAlphaPass(int pass, float cut) { g_morphAlphaPass = pass; g_morphAlphaCut = cut; }
+
 void a1ffDrawMorphMesh(GLuint posVBO, GLuint texVBO, GLuint ibo,
                        int numVerts, int numIndices,
                        int frameA, int frameB, float mixv, const float* color4,
@@ -1070,6 +1080,8 @@ void a1ffDrawMorphMeshRanges(GLuint posVBO, GLuint texVBO, GLuint ibo,
     glUniform4fv(mo_color, 1, color4 ? color4 : white);
     glUniform1i(mo_tex, 0);
     glUniform1i(mo_mode, mode);
+    glUniform1i(mo_alphaPass, g_morphAlphaPass);
+    glUniform1f(mo_alphaCut, g_morphAlphaCut);
     if (mode == 2) {
         // Static/invincibility block noise is screen-space; block size derives from eye-buffer height.
         GLint vp[4] = { 0, 0, 0, 0 };
