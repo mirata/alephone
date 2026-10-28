@@ -37,6 +37,7 @@
 #include "sdl_fonts.h"       // font_info (on-screen keyboard label rendering)
 #include "screen_drawing.h"  // draw_text / text_width
 #include "sdl_dialogs.h"     // get_theme_font / DEFAULT_WIDGET
+#include "OpenALManager.h"   // ReopenOutputDevice on regaining focus
 // NB: do NOT #include "Console.h" here -- it drags in preferences.h -> OGL_Setup.h -> OGL_Headers.h ->
 // gl_es_compat.h, whose `#define glEnable a1es_enable` (etc.) macros would hijack this file's
 // shader-based GL calls into fixed-function emulation and BLACK-OUT all VR rendering. Get the console
@@ -631,8 +632,16 @@ void pollEvents() {
 	while (xrPollEvent(s_instance, &ev) == XR_SUCCESS) {
 		if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
 			auto* ssc = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
+			const XrSessionState prevState = s_sessionState;
 			s_sessionState = ssc->state;
 			A1VR_LOG("session state -> %d", s_sessionState);
+			// Audio opened while we were backgrounded (launched with the headset asleep) is muted by the
+			// OS for good; reopen the output stream each time the user is actually back in the app.
+			if (s_sessionState == XR_SESSION_STATE_FOCUSED && prevState != XR_SESSION_STATE_FOCUSED
+				&& OpenALManager::Get()) {
+				OpenALManager::Get()->ReopenOutputDevice();
+				A1VR_LOG("audio output reopened on focus");
+			}
 			if (s_sessionState == XR_SESSION_STATE_READY) {
 				XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO };
 				bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -1981,6 +1990,8 @@ extern "C" bool VR_GetFire(void)
 	// read the holding hand raw instead.
 	if (VR_PhysicalWeaponsActive()) {
 		const int held = VR_GetHeldWeaponHand();
+		// carried by the foregrip: the gun hand has let go of the handle, so its trigger is off the gun
+		if (VR_IsForegripCarry()) return false;
 		if (held >= 0) return pwHandPrimaryFire(held);
 		return false;                      // empty-handed: nothing to fire (fists come later)
 	}
@@ -1999,7 +2010,7 @@ extern "C" bool VR_GetSecondaryFire(void)
 		if (s_isDualWield) return s_trigger[1 - primary] > 0.5f;
 		if (VR_GetHeldWeaponHand() < 0) return false;
 		// a hold-to-charge weapon (fusion pistol) held past the tap window
-		if (pwHandSecondaryFire(primary)) return true;
+		if (!VR_IsForegripCarry() && pwHandSecondaryFire(primary)) return true;   // not with the gun hand off it
 		// a two-handed weapon with a second fire mode (rifle grenades): the SUPPORT hand's trigger
 		if (s_pwSupportSecondaryFire && s_twoHandedLatched && s_trigger[1 - primary] > 0.5f) return true;
 		return false;
@@ -2631,7 +2642,7 @@ namespace {
 	const vr_wrist_tune_t kWristTuneDefault[VR_WRIST_TUNE_COUNT] = {
 		{ 0.0792157f, 0.0806447f, -0.0573509f, -0.6049514f, 0.6529721f, -0.2544991f, 0.3780099f, 0.1433470f },  // vitals
 		{ 0.0747495f, 0.0682425f, -0.0658134f, -0.5692487f, 0.6764292f, -0.2933260f, 0.3638122f, 0.1290760f },  // weapon
-		{ 0.2002988f, 0.0568758f, -0.0296484f, -0.6552007f, 0.7248635f, -0.0620054f, 0.2035686f, 0.3119187f },  // map
+		{ 0.19310984f, 0.0838431045f, -0.019112926f, -0.666803122f, 0.694558322f, -0.112320744f, 0.245655373f, 0.311918706f },  // map (Daniel's M2 tuning, 2026-10-22)
 	};
 	vr_wrist_tune_t s_wristTuneDefault[VR_WRIST_TUNE_COUNT];
 	vr_wrist_tune_t s_wristTune[VR_WRIST_TUNE_COUNT];
@@ -3524,8 +3535,10 @@ extern "C" void VR_SetTwoHandedDisabled(bool disabled) { s_twoHandedDisabled = d
 // takes the grip and is drawn on the gun, while the aim stays the primary hand's.
 static bool s_supportGripOnly = false;
 extern "C" void VR_SetSupportGripOnly(bool on) { s_supportGripOnly = on; }
+static bool s_fgCarry = false;
 extern "C" bool VR_IsSupportGripActive()
 {
+	if (s_fgCarry) return false;
 	if (s_isDualWield || !s_twoHandedLatched) return false;
 	if (s_twoHandedDisabled && !s_supportGripOnly) return false;
 	const int domHand = s_settings.dominantHand ? 0 : 1;
@@ -3549,12 +3562,55 @@ extern "C" void VR_SetGripAltFireEnabled(bool en) { s_gripAltFireEnabled = en; }
 
 extern "C" bool VR_IsTwoHandedActive()
 {
+	if (s_fgCarry) return false;       // carried by the foregrip: the support hand alone holds and aims it
 	if (s_isDualWield) return false;   // dual-wield uses both hands independently
 	if (s_twoHandedDisabled) return false;   // weapon opted out of two-handed grip (MML no_two_handed_weapon)
 	if (!s_twoHandedLatched) return false;   // latched on grip edge; see VR_BeginFrame
 	const int domHand = s_settings.dominantHand ? 0 : 1;
 	const int offHand = 1 - domHand;
 	return s_aimValid[domHand] && s_aimValid[offHand];
+}
+
+// ---- carried by the foregrip (Daniel, 2026-10-22) ----------------------------------------------------
+// Let go of the handle while steadying: the gun stays put in the support hand, kept in that controller's
+// axes (position, right, forward), until the handle is gripped again.
+static int   s_fgCarryHand = -1;
+static float s_fgCarryP[3], s_fgCarryR[3], s_fgCarryF[3];
+
+// A controller's axes, stage space: forward = the aim forward, right squared to it, up = right x forward.
+static bool fgHandBasis(int hand, float p[3], float R[3], float U[3], float F[3])
+{
+	float up[3];
+	if (!VR_GetAimPoseStage(hand, p, F) || !VR_GetAimOrientStage(hand, R, up)) return false;
+	const float d = v3dot(R, F);
+	for (int k = 0; k < 3; ++k) R[k] -= F[k] * d;
+	v3norm(R);
+	v3cross(R, F, U);
+	return true;
+}
+
+extern "C" void VR_ForegripCarryBegin(int supportHand, const float gunPos[3], const float gunRight[3], const float gunFwd[3])
+{
+	float p[3], R[3], U[3], F[3];
+	if (supportHand < 0 || supportHand > 1 || !fgHandBasis(supportHand, p, R, U, F)) return;
+	const float d[3] = { gunPos[0]-p[0], gunPos[1]-p[1], gunPos[2]-p[2] };
+	auto loc = [&](const float v[3], float o[3]) { o[0] = v3dot(v, R); o[1] = v3dot(v, U); o[2] = v3dot(v, F); };
+	loc(d, s_fgCarryP); loc(gunRight, s_fgCarryR); loc(gunFwd, s_fgCarryF);
+	s_fgCarryHand = supportHand;
+	s_fgCarry = true;
+}
+extern "C" void VR_ForegripCarryEnd(void) { s_fgCarry = false; s_fgCarryHand = -1; }
+extern "C" bool VR_IsForegripCarry(void) { return s_fgCarry; }
+extern "C" bool VR_GetForegripCarryPose(float pos[3], float right[3], float fwd[3])
+{
+	float p[3], R[3], U[3], F[3];
+	if (!s_fgCarry || !fgHandBasis(s_fgCarryHand, p, R, U, F)) return false;
+	for (int k = 0; k < 3; ++k) {
+		pos[k]   = p[k] + s_fgCarryP[0]*R[k] + s_fgCarryP[1]*U[k] + s_fgCarryP[2]*F[k];
+		right[k] = s_fgCarryR[0]*R[k] + s_fgCarryR[1]*U[k] + s_fgCarryR[2]*F[k];
+		fwd[k]   = s_fgCarryF[0]*R[k] + s_fgCarryF[1]*U[k] + s_fgCarryF[2]*F[k];
+	}
+	return true;
 }
 
 // Two-handed aim = the pure inter-hand vector (off-hand - dominant), normalized -- QuestZDoom's
@@ -3682,10 +3738,11 @@ static bool aimStageToWorld(int hand, float dir[3])
 // false if the controller pose isn't tracked. dir = Rz(yawOffset) * Z^T * aimForward(stage).
 extern "C" bool VR_GetWeaponAim(float dir[3])
 {
-	// Two-handed steadying: aim along the inter-hand vector instead of single controller
-	if (VR_IsTwoHandedActive()) {
-		float fwd[3];
-		if (VR_GetTwoHandedFwdStage(fwd)) {
+	// Two-handed steadying: aim along the inter-hand vector instead of single controller. Carried by the
+	// foregrip: along the gun, wherever the support hand holds it.
+	if (VR_IsTwoHandedActive() || s_fgCarry) {
+		float fwd[3], cp[3], cr[3];
+		if (s_fgCarry ? VR_GetForegripCarryPose(cp, cr, fwd) : VR_GetTwoHandedFwdStage(fwd)) {
 			const float zx = -fwd[0], zy = -fwd[2], zz = fwd[1];
 			const float yr = s_yawOffset * (2.0f * 3.14159265358979f / 512.0f);
 			const float cw = std::cos(yr), sw = std::sin(yr);
@@ -4544,6 +4601,10 @@ extern "C" void VR_SetIsDualWield(bool) {}
 extern "C" void VR_SetTwoHandedDisabled(bool) {}
 extern "C" void VR_SetSupportGripOnly(bool) {}
 extern "C" bool VR_IsSupportGripActive() { return false; }
+extern "C" void VR_ForegripCarryBegin(int, const float*, const float*, const float*) {}
+extern "C" void VR_ForegripCarryEnd(void) {}
+extern "C" bool VR_IsForegripCarry(void) { return false; }
+extern "C" bool VR_GetForegripCarryPose(float*, float*, float*) { return false; }
 extern "C" void VR_SetTwoHandedOffset(float, float) {}
 extern "C" void VR_SetSpriteViewOrigin(const world_point3d*) {}
 extern "C" bool VR_GetSpriteViewOrigin(world_point3d*) { return false; }

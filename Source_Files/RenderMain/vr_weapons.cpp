@@ -149,7 +149,7 @@ static void read_attach_attrs(const InfoTree& child, vr_attach_point& pt)
 	{
 		std::string hold;
 		if (child.read_attr("mag_hold", hold))
-			pt.mag_hold = (hold == "palm_up") ? 2 : (hold == "grip") ? 1 : 0;
+			pt.mag_hold = (hold == "nose_down") ? 3 : (hold == "palm_up") ? 2 : (hold == "grip") ? 1 : 0;
 	}
 	pt.defined = true;
 }

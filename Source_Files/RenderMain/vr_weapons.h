@@ -150,7 +150,8 @@ struct vr_attach_point
 	bool  drop_on_release;
 	// Magwells: how a magazine for this well sits in the hand. 0 = by shape (drums palm-up, box magazines
 	// in the grip), 1 = "grip" (stands up out of the fist), 2 = "palm_up" (lies on the palm, held by its
-	// bottom -- the measured grenade-drum hold). <vr_magwell mag_hold="grip|palm_up">.
+	// bottom -- the measured grenade-drum hold), 3 = "nose_down" (a rocket gripped round its middle, nose out
+	// the bottom of the fist, loaded sideways off the knuckles). <vr_magwell mag_hold="grip|palm_up|nose_down">.
 	int   mag_hold;
 };
 

@@ -481,6 +481,14 @@ void VR_SetTwoHandedDisabled(bool disabled);
 // true whenever the support hand holds the gun -- steadying (VR_IsTwoHandedActive) or support-only.
 void VR_SetSupportGripOnly(bool on);
 bool VR_IsSupportGripActive();
+// Carried by the foregrip (physical weapons): the gun hand lets go while the support hand steadies it, and
+// the gun stays where it was, held by the support hand alone -- the support controller carries it rigidly
+// (its pose here, stage space) and aims it. The gun is still the gun hand's: gripping the handle again
+// ends the carry and two-handing resumes. Two-handed / support grip read false while carrying.
+void VR_ForegripCarryBegin(int supportHand, const float gunPos[3], const float gunRight[3], const float gunFwd[3]);
+void VR_ForegripCarryEnd(void);
+bool VR_IsForegripCarry(void);
+bool VR_GetForegripCarryPose(float pos[3], float right[3], float fwd[3]);
 // Per-weapon two-handed angle offset (degrees), pushed each frame from the render seam (0,0 for
 // weapons without an MML <two_handed_offset>). Rotates the two-handed forward returned by
 // VR_GetTwoHandedFwdStage — so BOTH the weapon model and the firing aim pick it up. pitch tilts the

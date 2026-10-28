@@ -173,6 +173,26 @@ void OpenALManager::Stop() {
 	process_audio_active = false;
 }
 
+//Close and reopen the SDL output stream with the same spec. Horizon OS mutes ("restricted by appops")
+//an output stream opened while the app is in the background (e.g. launched with the headset asleep)
+//and never lifts it, so the VR code calls this whenever the session regains focus.
+void OpenALManager::ReopenOutputDevice() {
+	if (SDL_GetAudioStatus() == SDL_AUDIO_STOPPED && !process_audio_active) return;
+
+	SDL_AudioSpec spec = sdl_audio_specs_obtained;
+	spec.callback = MixerCallback;
+	spec.userdata = reinterpret_cast<void*>(this);
+
+	SDL_CloseAudio();
+	if (SDL_OpenAudio(&spec, nullptr) < 0) { //nullptr obtained = SDL converts to exactly this spec
+		logError("Could not reopen audio output device: %s", SDL_GetError());
+		process_audio_active = false;
+		return;
+	}
+
+	SDL_PauseAudio(!process_audio_active || paused_audio || is_using_recording_device);
+}
+
 void OpenALManager::ToggleDeviceMode(bool recording_device) {
 	is_using_recording_device = recording_device;
 	SDL_PauseAudio(is_using_recording_device);

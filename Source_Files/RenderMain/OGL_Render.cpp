@@ -3481,6 +3481,18 @@ static bool vr_skin_see_through(OGL_SkinData* skin)
     return any;
 }
 
+// How bright a weapon in the hand is: the original in-hand weapon sprite's light -- the room's light
+// (ambient_shade) combined with the player's own light (SelfLuminosity = the miner's light, brighter in a muzzle
+// flash) at depth 0, as FindShadingColor does for anything at the eye. The original never drew the gun black --
+// the player's light alone gives half brightness -- where taking the room's light by itself did, in a dark room
+// (Daniel, 2026-10-27: a player reported the 3D guns going completely black).
+static float vr_weapon_light(const rectangle_definition& RR)
+{
+	GLfloat c[3];
+	FindShadingColor(0.0, RR.ambient_shade, c);
+	return std::min(1.0f, std::max(0.0f, c[0]));
+}
+
 bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short CLUT,
     OGL_ModelData* ModelPtr,
     float cwx, float cwy, float cwz,
@@ -3493,7 +3505,7 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
     OGL_SkinData* SkinPtr = ModelPtr->GetSkin(CLUT);
     if (!SkinPtr) return false;
 
-    float amb = std::min(1.0f, std::max(0.0f, float(RR.ambient_shade) / float(FIXED_ONE)));
+    float amb = vr_weapon_light(RR);
     // Infravision: full-brightness tint (sprite_infravision.frag converts texture to greyscale × tint).
     const bool isInfravision = IsInfravisionActive();
     ShaderData.Color[0]   = isInfravision ? 1.0f : amb;
@@ -3827,7 +3839,9 @@ bool OGL_RenderVRWeaponQuad(rectangle_definition& RR, float verts[4][3], bool wo
 	else             glDisable(GL_DEPTH_TEST);
 	glDisable(GL_CULL_FACE);   // visible from both sides
 
-	float amb = std::min(1.0f, std::max(0.0f, float(RR.ambient_shade) / float(FIXED_ONE)));
+	// In the hand: the original weapon sprite's light (vr_weapon_light). Out in the world: the room's.
+	float amb = worldSprite ? std::min(1.0f, std::max(0.0f, float(RR.ambient_shade) / float(FIXED_ONE)))
+	                        : vr_weapon_light(RR);
 	// Infravision: sprite_infravision.frag converts texture to greyscale × tint; use full brightness.
 	GLfloat tint[3] = {1.0f, 1.0f, 1.0f};
 	if (IsInfravisionActive())
