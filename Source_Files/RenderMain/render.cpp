@@ -6246,6 +6246,8 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 	static int            s_cachedMd3Frame    = 0;
 	static bool           s_cachedWpnIsStatic = false;
 	static float          s_cachedHh      = 0.0f; // hh at last 3D render, for cached-weapon offset
+	static bool           s_cachedWpnFlipH    = false; // the mirror it was drawn with (a left hand mirrors)
+	static short          s_cachedWpnType     = NONE;  // the weapon it was, for the published pose
 	// Reload/holster slide fraction, one entry per hand (0=right, 1=left) so dual-wield weapons
 	// don't bleed their slide state into each other. Reused by the cached-weapon path below.
 	static float          s_lowerFrac[2] = {0.0f, 0.0f};
@@ -6763,6 +6765,8 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 			s_cachedMd3Frame    = pFrame;
 			s_cachedWpnIsStatic = isStaticWpn;
 			s_cachedHh          = hh;
+			s_cachedWpnFlipH    = rect.flip_horizontal;
+			s_cachedWpnType     = itemWeapon;
 			any3DThisCall = true;
 		}
 		if (!renderedAs3D)
@@ -6823,14 +6827,36 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 				wfwd_mdl[0]=nf[0]; wfwd_mdl[1]=nf[1]; wfwd_mdl[2]=nf[2];
 				wup_mdl[0]=nu[0];  wup_mdl[1]=nu[1];  wup_mdl[2]=nu[2];
 			}
-			rectangle_definition rect;
-			rect.ambient_shade = (short)(s_cachedWpnAmbient * float(FIXED_ONE));
-			if (!s_cachedPartF.empty())
+			// Held the way it was last drawn: the same mirror (a left-handed gun flipped to the right-hand model
+			// for the length of an empty click -- Daniel, 2026-11-20) and the same magazine parts.
+			rectangle_definition rect = {};
+			rect.ambient_shade   = (short)(s_cachedWpnAmbient * float(FIXED_ONE));
+			rect.flip_horizontal = s_cachedWpnFlipH;
+			const float cwz_held = cwz - s_lowerFrac[s_cachedWpnHand] * s_cachedHh * 4.0f;
+			// Weapon handling: re-parts it from the gun's live magazine state (a magazine released or pulled during
+			// the gap shows at once), and publishes the pose -- everything drawn on the gun (a loose magazine
+			// hanging in its well, the foregrip hand) reads it, and vanished for these frames without it.
+			std::vector<int> partF, partC;
+			bool parts = false;
+			short hw = NONE, hc = 0;
+			const bool handHasIt = VR_PhysicalWeaponsActive() &&
+				vr_hand_gun(current_player_index, s_cachedWpnHand, &hw, &hc) && hw == s_cachedWpnType;
+			if (handHasIt) parts = vr_gun_parts_now(s_cachedWpnModel, hw, hc, partF, partC);
+			if (parts)
+				OGL_SetVRWeaponModelParts(partF.data(), partC.data(), (int)partF.size());
+			else if (!s_cachedPartF.empty())
 				OGL_SetVRWeaponModelParts(s_cachedPartF.data(), s_cachedPartC.data(), (int)s_cachedPartF.size());
 			OGL_RenderVRWeaponModel(rect, s_cachedWpnColl, s_cachedWpnClut,
-				s_cachedWpnModel, cwx, cwy, cwz - s_lowerFrac[s_cachedWpnHand] * s_cachedHh * 4.0f,
+				s_cachedWpnModel, cwx, cwy, cwz_held,
 				wrx, wup_mdl, wfwd_mdl, s_cachedWpnIsStatic, s_cachedMd3Frame);
 			OGL_ClearVRWeaponModelParts();
+			if (handHasIt && s_cachedWpnHand >= 0 && s_cachedWpnHand < 2) {
+				vr_weapon_pose& wp = s_vrWeaponPose[s_cachedWpnHand];
+				wp.valid       = true;
+				wp.weapon_type = s_cachedWpnType;
+				wp.anchor[0]   = cwx; wp.anchor[1] = cwy; wp.anchor[2] = cwz_held;
+				for (int i = 0; i < 3; ++i) { wp.right[i] = wrx[i]; wp.up[i] = wup_mdl[i]; wp.fwd[i] = wfwd_mdl[i]; }
+			}
 		}
 	}
 

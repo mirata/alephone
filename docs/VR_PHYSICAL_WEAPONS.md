@@ -81,6 +81,16 @@ cycling had never been disabled in this mode.
 
 ### Open -- Daniel's list (add new items here)
 
+- 2026-11-20 (deployed, awaiting confirm): lefty, assault rifle, holding the trigger and pressing the mag release made
+  the magazines vanish and the gun flip to the right-hand model for a moment. Cause: the release zeroed the rounds,
+  the empty click left the engine with no weapon display items, and the renderer's "cached weapon" fallback drew
+  with an UNSET `flip_horizontal` (no left-hand mirror) and published no `s_vrWeaponPose`, so the loose magazines
+  and other on-gun drawing had nothing to hang on. Fixes: the fallback now keeps the last mirror, re-parts the
+  model from the live magazine state and publishes the pose. Rule changed (Daniel's call): a LOOSENED magazine
+  still feeds the gun, so a held trigger keeps firing until the mag is pulled or flicked out. `vr_eject_magazine`
+  no longer zeroes `rounds_loaded`; `vr_sync_loose_mag_rounds` keeps the loose mag's count current after every
+  shot (only for the trigger that fired); `vr_enforce_empty_wells` now empties only on VR_MAG_OUT. A mag pulled and
+  let go half-in still hangs LOOSE with the gun empty, as before.
 - 2026-10-17 (deployed, awaiting confirm): a loose main mag also flicks out on a DOWNWARD snap
   (world-down speed > 2 m/s, or the upward stop-jolt > 25 m/s^2 after a > 1 m/s downward swing), any gun
   orientation. NEW Experimental pref "Wrist HUD" (`wristHud`, XML `wrist_hud`): the Enhanced HUD reports

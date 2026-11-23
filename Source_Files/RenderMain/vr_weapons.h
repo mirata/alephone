@@ -271,9 +271,8 @@ const vr_attach_point* VR_GetMagwell2OrDefault(short weapon_type);
 // hand out magazines for these.
 bool VR_WeaponUsesSpinReload(short weapon_type);
 
-// Magazine state per weapon. Ejecting LOOSENS the magazine: the rounds left in it go (the engine has no
-// partial magazines) and it hangs in the magwell until pulled out by the free hand or shaken free with a
-// hard flick. A new magazine only seats once the old one is OUT. Weapons start with their mag IN.
+// Magazine state per weapon. Ejecting LOOSENS the magazine: it hangs in the magwell, still feeding the gun,
+// until pulled out by the free hand or shaken free with a hard flick, and the rounds left go with it then. A new magazine only seats once the old one is OUT. Weapons start with their mag IN.
 enum { VR_MAG_IN, VR_MAG_LOOSE, VR_MAG_OUT };
 // well: 0 = the main magwell, 1 = the second one (the rifle's grenade launcher).
 int  VR_GetMagState(short weapon_type, int well = 0, int copy = 0);   // copy: which gun of a two-fisted pair

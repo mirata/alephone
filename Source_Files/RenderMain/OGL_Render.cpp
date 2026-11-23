@@ -3620,12 +3620,53 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
-        auto draw = [&]() {
+        // Surfaces named <name>_sight (scope glass) draw last in SCREEN blend mode -- black clear, bright
+        // texels lighten what is behind them -- so the glass reads as reflections rather than a tinted pane
+        // (Daniel, 2026-11-22). Only in the normal look: a ghost, an outline, static or infravision keep them
+        // in with the rest. Of the parts asked for (none = the whole model), the sight ones split off here.
+        std::vector<int> normF, normC, scrF, scrC;
+        bool split = false;
+        if (!vrGhost && mode == 0) {
+            const auto& surfs = ModelPtr->Model.MD3Surfaces;
+            auto isSight = [](const std::string& name) {
+                const size_t l = 6;   // "_sight"
+                if (name.size() < l) return false;
+                for (size_t i = 0; i < l; ++i)
+                    if (tolower((unsigned char)name[name.size() - l + i]) != "_sight"[i]) return false;
+                return true;
+            };
+            std::vector<int> sightFirst;
+            for (const auto& sf : surfs)
+                if (isSight(sf.name)) sightFirst.push_back((int)sf.firstIndex);
+            if (!sightFirst.empty()) {
+                split = true;
+                auto sightAt = [&](int first) {
+                    return std::find(sightFirst.begin(), sightFirst.end(), first) != sightFirst.end();
+                };
+                if (s_vrPartFirst.empty()) {
+                    for (const auto& sf : surfs) {
+                        auto& F = sightAt((int)sf.firstIndex) ? scrF : normF;
+                        auto& C = sightAt((int)sf.firstIndex) ? scrC : normC;
+                        F.push_back((int)sf.firstIndex); C.push_back((int)sf.numIndices);
+                    }
+                } else {
+                    for (size_t r = 0; r < s_vrPartFirst.size(); ++r) {
+                        auto& F = sightAt(s_vrPartFirst[r]) ? scrF : normF;
+                        auto& C = sightAt(s_vrPartFirst[r]) ? scrC : normC;
+                        F.push_back(s_vrPartFirst[r]); C.push_back(s_vrPartCount[r]);
+                    }
+                }
+            }
+        }
+        auto drawRanges = [&](int drawMode, const std::vector<int>& F, const std::vector<int>& C) {
             a1ffDrawMorphMeshRanges(ModelPtr->VR_PosVBO, ModelPtr->VR_TexVBO, ModelPtr->VR_IBO,
                 ModelPtr->VR_NumVerts, ModelPtr->VR_NumIndices, fA, fB, mixv, ShaderData.Color,
-                mode, staticTime,
-                s_vrPartFirst.empty() ? nullptr : s_vrPartFirst.data(),
-                s_vrPartCount.empty() ? nullptr : s_vrPartCount.data(), (int)s_vrPartFirst.size());
+                drawMode, staticTime,
+                F.empty() ? nullptr : F.data(), C.empty() ? nullptr : C.data(), (int)F.size());
+        };
+        auto draw = [&]() {
+            if (!split) { drawRanges(mode, s_vrPartFirst, s_vrPartCount); return; }
+            if (!normF.empty()) drawRanges(mode, normF, normC);   // empty would mean "everything"
         };
         if (!vrGhost && mode == 0 && vr_skin_see_through(SkinPtr)) {
             // A skin with see-through texels (scope glass): solid texels first, writing depth, then the
@@ -3642,6 +3683,16 @@ bool OGL_RenderVRWeaponModel(rectangle_definition& RR, short Collection, short C
             glDepthMask(GL_TRUE);
         } else
             draw();
+        if (!scrF.empty()) {
+            // The glass, over everything else of the gun: depth-tested, but writing no depth so it never
+            // hides what is behind it.
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+            drawRanges(4, scrF, scrC);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(vrGhost ? GL_FALSE : GL_TRUE);
+        }
         glUseProgram(0);
     } else
 #endif

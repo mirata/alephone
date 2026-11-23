@@ -1395,9 +1395,9 @@ bool vr_hand_gun(short player_index, int hand, short *weapon_out, short *copy_ou
 }
 
 /* VR physical weapons: the magazine release on the controller of `hand` LOOSENS the magazine of the gun in
-   that hand -- only that gun: one of a pair of magnums, or the second hand's own weapon. The rounds go with
-   the magazine (the gun dry-fires from here) and it hangs in the well until pulled out or, the main one,
-   shaken free with a flick. Well 0 is the main magazine; well 1 is the second trigger's own ammo when it
+   that hand -- only that gun: one of a pair of magnums, or the second hand's own weapon. It hangs in the well,
+   still feeding the gun (a held trigger keeps firing), until pulled out or, the main one, shaken free with a
+   flick -- the rounds left go with it then. Well 0 is the main magazine; well 1 is the second trigger's own ammo when it
    differs (the rifle's grenades). Returns false when there was nothing to loosen. */
 bool vr_eject_magazine(short player_index, int hand)
 {
@@ -1420,15 +1420,9 @@ bool vr_eject_magazine(short player_index, int hand)
 		if (VR_GetMagState(w, well, copy) != VR_MAG_IN) continue;
 		// A pair: exactly this gun's trigger. Otherwise the trigger(s) this well feeds.
 		const short feed = twofisted ? copy : (well ? _secondary_weapon : _primary_weapon);
+		// The rounds stay in the gun: a loose magazine still feeds it (a held trigger keeps firing) until it
+		// is pulled or flicked out -- vr_sync_loose_mag_rounds keeps this count current as it fires.
 		VR_SetLooseMagRounds(w, get_trigger_data(player_index, w, feed)->rounds_loaded, well, copy);
-		for (short which_trigger = 0; which_trigger < NUMBER_OF_TRIGGERS; ++which_trigger)
-		{
-			if (twofisted && which_trigger != copy) continue;
-			struct trigger_definition *td = get_trigger_definition(player_index, w, which_trigger);
-			struct trigger_data *trigger = get_trigger_data(player_index, w, which_trigger);
-			if (!td || !trigger || td->ammunition_type != ammo) continue;
-			trigger->rounds_loaded = 0;   // whatever it is doing -- mid-shot included -- the rounds left with the mag
-		}
 		VR_SetMagState(w, VR_MAG_LOOSE, well, copy);
 		loosened = true;
 	}
@@ -1728,9 +1722,30 @@ static void vr_update_offhand_weapon(short player_index)
    engine only calls reload_weapon on a state transition (end of a shot / raise), not every idle tick:
    a gun that clicked empty would otherwise never notice the new mag. Only triggers fed by the seated
    magazine's ammunition reload, so the assault rifle's grenade launcher is not refilled by a bullet mag. */
-/* VR weapon handling: a gun whose magazine is loose or out has NO rounds -- the rounds are in the magazine.
+/* VR weapon handling: a LOOSENED magazine is still in the well and still feeds the gun (Daniel, 2026-11-20:
+   holding the trigger through a mag release should keep firing until the magazine is pulled). The rounds it
+   carries are tracked as the gun fires, so pulling it -- or letting go of the release to reseat it -- takes
+   exactly what is left. Called after every shot, for the trigger that fired only: a magazine pulled and let go
+   half-in also hangs LOOSE, but the gun holds none of its rounds, so its count must not be touched. */
+static void vr_sync_loose_mag_rounds(short player_index, short w, short t)
+{
+	if (!VR_PhysicalWeaponsActive() || w == NONE || !VR_WeaponNeedsManualReload(w) ||
+	    VR_WeaponUsesSpinReload(w) || VR_WeaponDirectLoad(w)) return;
+	struct weapon_definition *definition = get_weapon_definition(w);
+	const bool twofisted = weapon_is_twofisted(w);
+	const short ammo0 = definition->weapons_by_trigger[_primary_weapon].ammunition_type;
+	struct trigger_definition *td = get_trigger_definition(player_index, w, t);
+	struct trigger_data *trigger = get_trigger_data(player_index, w, t);
+	if (!td || !trigger || td->ammunition_type == NONE) return;
+	const int well = twofisted ? 0 : (td->ammunition_type == ammo0 ? 0 : 1);
+	const int copy = twofisted ? t : 0;
+	if (VR_GetMagState(w, well, copy) == VR_MAG_LOOSE)
+		VR_SetLooseMagRounds(w, trigger->rounds_loaded > 0 ? trigger->rounds_loaded : 0, well, copy);
+}
+
+/* VR weapon handling: a gun whose magazine is OUT has NO rounds -- the rounds left with the magazine.
    Enforced every tick for the weapon being serviced (both passes), so nothing can leave a round in a gun
-   whose magazine has gone: an eject mid-shot used to leave the pistol and fusion pistol firing. */
+   whose magazine has gone. (A merely loosened magazine still feeds it: see vr_sync_loose_mag_rounds.) */
 static void vr_enforce_empty_wells(short player_index, short w)
 {
 	if (!VR_PhysicalWeaponsActive() || w == NONE || !VR_WeaponNeedsManualReload(w) ||
@@ -1745,7 +1760,7 @@ static void vr_enforce_empty_wells(short player_index, short w)
 		if (!td || !trigger || td->ammunition_type == NONE) continue;
 		const int well = twofisted ? 0 : (td->ammunition_type == ammo0 ? 0 : 1);
 		const int copy = twofisted ? t : 0;
-		if (VR_GetMagState(w, well, copy) != VR_MAG_IN && trigger->rounds_loaded > 0) trigger->rounds_loaded = 0;
+		if (VR_GetMagState(w, well, copy) == VR_MAG_OUT && trigger->rounds_loaded > 0) trigger->rounds_loaded = 0;
 		// ...and a charge in progress goes with the rounds (the fusion pistol kept humming, then clicked).
 		if (trigger->rounds_loaded <= 0 && td->charging_ticks &&
 		    (trigger->state == _weapon_charging || trigger->state == _weapon_charged))
@@ -2807,7 +2822,10 @@ static void fire_weapon(
 					}
 				}
 			}
-			
+
+			/* VR weapon handling: a loosened magazine still feeding the gun loses this round too. */
+			vr_sync_loose_mag_rounds(player_index, player_weapons->current_weapon, which_trigger);
+
 			/* Fire the projectile */
 			// Added modification of guided-projectile patch from AlexJLS@aol.com;
 			// avoid doing search for targets for an unguided projectile.

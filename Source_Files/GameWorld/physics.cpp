@@ -90,6 +90,9 @@ running backwards shouldn’t mean doom in a fistfight
 #include "Packing.h"
 
 #include "vr_openxr.h"   // VR analog movement (single-player per-axis displacement scaling)
+#if defined(__ANDROID__)
+#include <android/log.h>   // TEMP A1MOVE movement-stutter diagnostic
+#endif
 
 #include <string.h>
 #include <cstdlib>
@@ -880,6 +883,16 @@ static void physics_update(
 		const float smag = strafe  < 0 ? -strafe  : strafe;
 		move_velocity      = (_fixed)(move_velocity * fmag);
 		move_perp_velocity = (_fixed)(move_perp_velocity * smag);
+		// TEMP DIAGNOSTIC (2026-11-14, A1MOVE): physics' view of the same tick -- the action flags it
+		// actually got (may differ from what parse_keymap produced if the queue replays/skips), the
+		// velocity before/after analog scaling, and the analog magnitude it read LIVE from the stick.
+		if (fmag > 0.0f || smag > 0.0f || variables->velocity)
+			__android_log_print(ANDROID_LOG_INFO, "A1MOVE",
+				"  phys t=%d af=0x%08x F%d vel=%d->%d perp=%d->%d fmag=%.2f smag=%.2f",
+				(int)dynamic_world->tick_count, (unsigned)action_flags,
+				(action_flags & _moving_forward) ? 1 : 0,
+				(int)variables->velocity, (int)move_velocity,
+				(int)variables->perpendicular_velocity, (int)move_perp_velocity, fmag, smag);
 	}
 #endif
 	new_position.x+= (move_velocity*cosine-move_perp_velocity*sine)>>TRIG_SHIFT;

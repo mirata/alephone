@@ -80,6 +80,9 @@ Feb 20, 2002 (Woody Zenfell):
 #include <string.h>
 #include <stdlib.h>
 #include <cmath>   // std::sqrt (VR net block aim quantization)
+#if defined(__ANDROID__)
+#include <android/log.h>   // TEMP A1MOVE movement-stutter diagnostic
+#endif
 
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -1721,6 +1724,51 @@ uint32 parse_keymap(void)
 		  } else if (s_turnStickGesture == kTurnStickIdle) {
 			  mapZoomArmed = true;
 		  }
+	  }
+
+	  // TEMP DIAGNOSTIC (2026-11-14): "full-forward stick sometimes stutters/stops". One line per tick
+	  // (logcat tag A1MOVE) while the move stick is deflected, plus the tick it's released. Columns:
+	  //   dt   = us since the previous parse_keymap (tick cadence; a big gap = a frame/tick stall)
+	  //   stk  = raw routed move stick x,y   an = deadzoned analog strafe,forward
+	  //   F/B/L/R/run = final action flags   kb = locomotion freeze (console|magwell|wristTune&&wristHud)
+	  //   term/net    = terminal mode / networked
+	  //   vel  = physics velocity, perp (as of the last tick)   dpos = location moved since last tick (WU)
+	  //   hm   = room-scale head move this tick (WU)
+	  if (VR_IsActive())
+	  {
+		  static uint64_t s_dbgLastUs = 0;
+		  static world_point3d s_dbgLastLoc = {0, 0, 0};
+		  static bool s_dbgWasActive = false;
+		  const uint64_t nowUs = machine_tick_count_us();
+		  float mx = 0, my = 0, ast = 0, afw = 0, hmx = 0, hmy = 0;
+		  VR_GetMove(&mx, &my);
+		  VR_GetAnalogMove(&ast, &afw);
+		  VR_GetHeadMove(&hmx, &hmy);
+		  const bool active = (std::fabs(mx) > 0.15f || std::fabs(my) > 0.15f);
+		  if (active || s_dbgWasActive)
+		  {
+			  const world_point3d loc = local_player->location;
+			  const int ddx = loc.x - s_dbgLastLoc.x, ddy = loc.y - s_dbgLastLoc.y;
+			  __android_log_print(ANDROID_LOG_INFO, "A1MOVE",
+				  "t=%d dt=%lluus stk=%.2f,%.2f an=%.2f,%.2f F%d B%d L%d R%d run%d abs%d kb=%d(c%d m%d w%d/%d) term%d net%d "
+				  "vel=%d,%d dpos=%d,%d(%.0f) hm=%.1f,%.1f facing=%d%s",
+				  (int)dynamic_world->tick_count, (unsigned long long)(nowUs - s_dbgLastUs),
+				  mx, my, ast, afw,
+				  (flags & _moving_forward) ? 1 : 0, (flags & _moving_backward) ? 1 : 0,
+				  (flags & _sidestepping_left) ? 1 : 0, (flags & _sidestepping_right) ? 1 : 0,
+				  (flags & _run_dont_walk) ? 1 : 0, (flags & _absolute_position_mode) ? 1 : 0,
+				  (VR_InGameKeyboardActive() || VR_GetMagwellTuneMode() || (VR_WristTuningOn() && VR_WristHudActive())) ? 1 : 0,
+				  VR_InGameKeyboardActive() ? 1 : 0, VR_GetMagwellTuneMode() ? 1 : 0,
+				  VR_WristTuningOn() ? 1 : 0, VR_WristHudActive() ? 1 : 0,
+				  player_in_terminal_mode(local_player_index) ? 1 : 0, game_is_networked ? 1 : 0,
+				  (int)local_player->variables.velocity, (int)local_player->variables.perpendicular_velocity,
+				  ddx, ddy, std::sqrt((float)ddx * ddx + (float)ddy * ddy),
+				  hmx, hmy, (int)local_player->facing,
+				  active ? "" : " RELEASED");
+		  }
+		  s_dbgWasActive = active;
+		  s_dbgLastUs = nowUs;
+		  s_dbgLastLoc = local_player->location;
 	  }
 #endif
     } // if(get_keyboard_controller_status())

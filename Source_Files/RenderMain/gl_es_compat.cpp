@@ -887,6 +887,9 @@ void ensureMorph() {
         "    fragColor = vec4(sr, sg, sb, uColor.a * c.a);\n"
         "  } else if (uMode == 3) {\n"
         "    fragColor = vec4(uColor.rgb, uColor.a * step(0.5, c.a));\n"
+        "  } else if (uMode == 4) {\n"
+        // Screen blend (glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR)): black = clear, bright = reflection.
+        "    fragColor = vec4(c.rgb * uColor.rgb * c.a, 1.0);\n"
         "  } else if (uMode == 1) {\n"
         "    float avg = (c.r + c.g + c.b) / 3.0;\n"
         "    fragColor = vec4(uColor.rgb * avg, uColor.a * c.a);\n"
