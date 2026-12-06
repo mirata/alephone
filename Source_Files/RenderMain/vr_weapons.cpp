@@ -42,6 +42,9 @@ static std::set<short> s_noTwoHandedWeapons;
 static std::map<short, float> s_casingFwdOffsets;
 static std::map<short, float> s_spreadScales;
 static std::map<short, TwoHandedOffset> s_twoHandedOffsets;
+// <vr_hand_pose>: key = state * 256 + (weapon + 1); weapon NONE (-1) = any weapon
+static std::map<int, vr_hand_pose> s_handPoses;
+static int vr_hand_pose_key(int state, short weapon) { return state * 256 + (weapon + 1); }
 
 
 // ---------------- physical weapons (experimental) -- see docs/VR_PHYSICAL_WEAPONS.md ----------
@@ -304,6 +307,7 @@ void reset_mml_vr_weapons()
 	s_casingFwdOffsets.clear();
 	s_spreadScales.clear();
 	s_twoHandedOffsets.clear();
+	s_handPoses.clear();
 	s_attachPoints.clear();
 	s_weaponHolsterSlot.clear();
 	s_throwParams.clear();
@@ -379,6 +383,37 @@ void parse_mml_vr_weapons(const InfoTree& root)
 			child.read_attr("yaw",   off.yaw);
 			s_twoHandedOffsets[index] = off;
 		}
+	}
+
+	for (const InfoTree& child : root.children_named("vr_hand_pose"))
+	{
+		static const char* kStates[VR_HAND_POSE_COUNT] = { "idle", "grip", "steady", "mag", "seat" };
+		std::string st;
+		if (!child.read_attr("pose", st)) continue;
+		int state = -1;
+		for (int i = 0; i < VR_HAND_POSE_COUNT; ++i) if (st == kStates[i]) state = i;
+		if (state < 0) continue;
+		short weapon = -1;                               // absent: any weapon
+		std::string wname;
+		if (child.read_attr("weapon", wname)) {
+			auto it = kWeaponNames.find(wname);
+			if (it == kWeaponNames.end()) continue;      // unknown weapon: ignore rather than apply to all
+			weapon = it->second;
+		}
+		vr_hand_pose hp;
+		child.read_attr("frame", hp.frame);
+		child.read_attr("frame_count", hp.frame_count);
+		child.read_attr("blend_ms", hp.blend_ms);
+		child.read_attr("hold_ms", hp.hold_ms);
+		std::string drive;
+		if (child.read_attr("drive", drive))
+			hp.drive = drive == "grip" ? VR_HAND_DRIVE_GRIP : drive == "trigger" ? VR_HAND_DRIVE_TRIGGER :
+			          drive == "stick" ? VR_HAND_DRIVE_STICK : VR_HAND_DRIVE_NONE;
+		if (hp.frame < 0) hp.frame = 0;
+		if (hp.frame_count < 1) hp.frame_count = 1;
+		if (hp.blend_ms < 0.f) hp.blend_ms = 0.f;
+		if (hp.hold_ms < 0.f) hp.hold_ms = 0.f;
+		s_handPoses[vr_hand_pose_key(state, weapon)] = hp;
 	}
 
 	// ---- physical weapons: model-local attach points -------------------------------------
@@ -528,6 +563,15 @@ void VR_GetWeaponTwoHandedOffset(short weapon_type, float* pitch_deg, float* yaw
 	if (yaw_deg)   *yaw_deg   = y;
 }
 
+const vr_hand_pose* VR_GetHandPose(int state, short weapon_type)
+{
+	if (weapon_type >= 0) {
+		auto it = s_handPoses.find(vr_hand_pose_key(state, weapon_type));
+		if (it != s_handPoses.end()) return &it->second;
+	}
+	auto it = s_handPoses.find(vr_hand_pose_key(state, -1));
+	return it != s_handPoses.end() ? &it->second : nullptr;
+}
 
 // ---------------- physical weapons: accessors -------------------------------------------------
 

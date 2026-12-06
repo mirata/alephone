@@ -661,6 +661,17 @@ struct vr_weapon_pose
 	float right[3], up[3], fwd[3];    // orthonormal basis, world space
 };
 static vr_weapon_pose s_vrWeaponPose[2];   // indexed by hand (0 = left, 1 = right)
+// The model and animation frame each hand's gun was last drawn with: a loosened magazine hanging in the gun is
+// drawn from the same model at the same frame, so it kicks with the gun's firing animation instead of staying
+// at the idle pose (Daniel, 2026-11-23: the magnum's loose mag did not follow the gun when shooting).
+struct vr_gun_draw_frame
+{
+	const OGL_ModelData* mdl = nullptr;
+	int   frame = 0, next = -1;
+	float mix = 0.f;
+	uint32_t frameNo = 0;   // s_vrFrameNo it was drawn on (stale after a few frames: the gun is gone)
+};
+static vr_gun_draw_frame s_vrGunDrawFrame[2];
 // Where each hand's gun was last drawn, in STAGE space (position, right, forward) -- what a foregrip carry
 // keeps when the gun hand lets go (VR_ForegripCarryBegin).
 static float    s_gunStageP[2][3], s_gunStageR[2][3], s_gunStageF[2][3];
@@ -1050,6 +1061,22 @@ static bool vr_hand_near_loose_mag(float W, int hand, const float pos[3]);
 static bool vr_hand_world_pose(const vr_body_frame& bf, int hand,
                                float pos[3], float wr[3], float wu[3], float wf[3]);
 
+// A grip in reach of both an ammo pouch that would hand over a magazine and a weapon holster (bestSlot at
+// squared distance bestD2; -1 for none): does the pouch win? The nearer one does, and so does the pouch
+// when the hand is above the halfway height between them -- pouches sit above the hips, so a hand up there
+// is reaching for a magazine (Daniel, 2026-11-25). Shared by the grab and the hover highlight.
+static bool vr_pouch_wins(const view_data* view, int hand, float hx, float hy, float hz, int bestSlot, float bestD2)
+{
+	float pd2 = 0.f;
+	const int pouch = vr_nearest_dispensing_pouch(view, hand, hx, hy, hz, &pd2);
+	if (pouch < 0) return false;
+	if (bestSlot < 0 || pd2 < bestD2) return true;
+	float pc[3], hc[3];
+	vr_holster_world_pos(view, pouch, pc);
+	vr_holster_world_pos(view, bestSlot, hc);
+	return pc[2] > hc[2] && hz >= 0.5f * (pc[2] + hc[2]);
+}
+
 // What the two hands are holding right now, in real weapon types (the dual-wield pseudo-types folded
 // back to the weapon, with a count of two).
 struct vr_hands_state
@@ -1059,6 +1086,17 @@ struct vr_hands_state
 	int   primaryCount;    // 2 while a two-fisted pair is up
 	short offhand;         // the second hand's own weapon, NONE if none
 };
+
+
+// May this hand's grip take a magazine from a pouch? A free hand while the other holds a gun (or carries it
+// by the foregrip); with weapon select on, ANY hand not holding a gun or a magazine -- the pouches hold the
+// chosen weapon's ammo then (see vr_pouch_ammo_type).
+static bool vr_hand_may_take_ammo(const vr_hands_state& hs, int hand)
+{
+	if (hs.offhand != NONE || VR_GetHandMagazine(hand) != NONE) return false;
+	if (vr_hand_reaches_for_ammo(hs.heldHand, hand)) return true;
+	return VR_WeaponSelectModeActive() && hs.heldHand != hand && hs.primaryCount < 2;
+}
 
 static void vr_get_hands_state(vr_hands_state& hs)
 {
@@ -1535,33 +1573,23 @@ static short vr_ws_forgiving_pick(const view_data* view, float W, int hand, floa
 {
 	if (!VR_WeaponSelectModeActive() || VR_GetHandMagazine(hand) != NONE) return NONE;
 	if (hs.heldHand == hand || (hs.heldHand >= 0 && (hs.offhand != NONE || hs.primaryCount >= 2))) return NONE;
-	// near a loosened magazine
-	{
-		const float hp[3] = { hx, hy, hz };
-		if (vr_hand_near_loose_mag(W, hand, hp)) return NONE;
-	}
-	// reaching to the other hand's weapon (twice its two-handed grab radius)
-	if (hs.heldHand >= 0 && s_vrWeaponPose[hs.heldHand].valid) {
+	// (A loosened magazine in reach was already pulled before this is asked -- no ring around it either.)
+	// Reaching to the other hand's weapon: its own steadying reach, no more. The pouches need no exclusion
+	// here at all -- a pouch in reach with a magazine for you has already handed it over before this is
+	// asked, so getting here means no magazine is coming. The old buffers (2x the steadying reach, 1.5x a
+	// pouch's) were rings where neither a magazine nor the pistol came (Daniel, 2026-11-25: "a range where
+	// neither pistol nor mag is grabbed"). The rule is: grip, and if nothing else is taken, the pistol is.
+	if (hs.heldHand >= 0 && s_vrWeaponPose[hs.heldHand].valid &&
+	    !VR_IsWeaponTwoHandedDisabled(s_vrWeaponPose[hs.heldHand].weapon_type)) {
 		const vr_weapon_pose& wp = s_vrWeaponPose[hs.heldHand];
 		const vr_attach_point* fg = VR_GetForegripOrDefault(wp.weapon_type);
 		float target[3];
 		vr_weapon_local_to_world(wp, W, fg->x, fg->y, fg->z, target);
 		const float dx = hx-target[0], dy = hy-target[1], dz = hz-target[2];
-		const float r = 2.f * fg->radius * W;
+		const float r = fg->radius * W;
 		if (dx*dx + dy*dy + dz*dz <= r*r) return NONE;
 	}
-	// in or near a pouch that is for the gun in the other hand (even if out of that ammo). With no gun
-	// held a pouch has no job and is not there at all (Daniel, 2026-10-16: empty-handed, a grip over the
-	// pouches did nothing -- a dead zone right by the holsters).
-	for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot) {
-		if (!VR_HolsterSlotIsPouch(slot) || vr_pouch_ammo_type(slot, hand) == NONE) continue;
-		vr_holster_anchor pa;
-		VR_GetHolsterAnchorForPlayer(slot, VR_EyeHeightM(), &pa);
-		float c[3]; vr_holster_world_pos(view, slot, c);
-		const float dx = hx-c[0], dy = hy-c[1], dz = hz-c[2];
-		const float r = pa.radius * 1.5f * W;
-		if (dx*dx + dy*dy + dz*dz <= r*r) return NONE;
-	}
+	(void)view;
 	int pick = -1;
 	for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot) {
 		if (visible[slot] == NONE || visible[slot] != s_wsSelected) continue;
@@ -1666,10 +1694,13 @@ static void vr_update_holster_grabs(const view_data* view)
 			const short w = s_deferGrab[hand];
 			s_deferGrab[hand] = NONE;
 			if (hsd.offhand != NONE) continue;
-			const bool took = (w == hsd.primary && weapon_is_twofisted(w))
-			                ? vr_raise_second_weapon(current_player_index)
-			                : vr_set_offhand_weapon(current_player_index, w);
+			const bool pair = (w == hsd.primary && weapon_is_twofisted(w));
+			const bool took = pair ? vr_raise_second_weapon(current_player_index)
+			                       : vr_set_offhand_weapon(current_player_index, w);
 			if (took) VR_Vibrate(hand, 40, 0.6f);
+			// The second of a pair refused for now (the first still settling after a reload or a hand letting
+			// go): keep trying while the grip stays closed, rather than losing the draw (Daniel, 2026-11-23).
+			else if (pair) s_deferGrab[hand] = w;
 		}
 	}
 
@@ -1726,14 +1757,17 @@ static void vr_update_holster_grabs(const view_data* view)
 			const float gx = hx-target[0], gy = hy-target[1], gz = hz-target[2];
 			const float gd2 = gx*gx + gy*gy + gz*gz;
 			const float gr = fg->radius * W;
-			if (gd2 <= gr*gr && (best == NONE || gd2 < bestD2)) continue;   // steadying, not grabbing
+			// ...except the other half of the pair you hold, within its holster's reach: that draws. The held
+			// magnum low by your hip put the off hip inside its steadying reach, and the grip there did
+			// nothing at all (Daniel, 2026-11-24: "no mag and no pistol" after a reload).
+			const bool pairDraw = best != NONE && best == hs.primary && hs.primaryCount < 2 && weapon_is_twofisted(best);
+			if (gd2 <= gr*gr && !pairDraw && (best == NONE || gd2 < bestD2)) continue;   // steadying, not grabbing
 		}
 
 		// A pouch nearer than any holster wins. The pouches sit out by the off-hand hip, and reaching
 		// into one must not pull the second magnum off that hip instead.
-		if (vr_hand_reaches_for_ammo(hs.heldHand, hand) && hs.offhand == NONE && VR_GetHandMagazine(hand) == NONE) {
-			float pd2 = 0.f;
-			if (vr_nearest_dispensing_pouch(view, hand, hx, hy, hz, &pd2) >= 0 && (best == NONE || pd2 < bestD2)) {
+		if (vr_hand_may_take_ammo(hs, hand)) {
+			if (vr_pouch_wins(view, hand, hx, hy, hz, best == NONE ? -1 : bestSlot, bestD2)) {
 				vr_try_grab_magazine(view, hand, hx, hy, hz);
 				continue;
 			}
@@ -1743,6 +1777,7 @@ static void vr_update_holster_grabs(const view_data* view)
 		if (pick == NONE) {
 			// Not on a weapon holster, and this hand is free: try the ammo pouches.
 			if ((hs.heldHand != hand || VR_IsForegripCarry()) && hs.offhand == NONE && VR_GetHandMagazine(hand) == NONE &&
+			    (hs.heldHand >= 0 || vr_hand_may_take_ammo(hs, hand)) &&
 			    vr_try_grab_magazine(view, hand, hx, hy, hz))
 				continue;
 			// Weapon select: nothing else wanted -- the chosen weapon flies into this hand from its holster.
@@ -1765,10 +1800,11 @@ static void vr_update_holster_grabs(const view_data* view)
 				// The other hand already holds the primary. The same two-fisted weapon pairs up (dual
 				// magnums); anything else goes into THIS hand as its own weapon, and the primary stays
 				// exactly where it is.
-				const bool took = (best == hs.primary && weapon_is_twofisted(best))
-				                ? vr_raise_second_weapon(current_player_index)
-				                : vr_set_offhand_weapon(current_player_index, best);
+				const bool pair = (best == hs.primary && weapon_is_twofisted(best));
+				const bool took = pair ? vr_raise_second_weapon(current_player_index)
+				                       : vr_set_offhand_weapon(current_player_index, best);
 				if (took) VR_Vibrate(hand, 40, 0.6f);
+				else if (pair) s_vrGrabDefer[hand] = best;   // retried while the grip stays closed (above)
 			}
 		}
 	}
@@ -1842,8 +1878,12 @@ static void vr_update_holster_grabs(const view_data* view)
 					}
 				}
 			} else if (heldUp) {
-				if (!otherUp) {
-					if (VR_IsSupportGripActive() && s_vrFrameNo - s_gunStageFrame[held] <= 2) {
+				// The other grip only counts as holding this gun when it is ON it -- latched as a steadying or
+				// support grip. Closed round a magazine, or still closed from seating one, it is not: the gun
+				// goes back on the body like any let-go. It used to jump into that hand (Daniel, 2026-11-25:
+				// a gun AND a mag in one hand; the reloaded gun swapping hands mid-way through reloading a pair).
+				if (!otherUp && VR_IsSupportGripActive() && VR_GetHandMagazine(1 - held) == NONE) {
+					if (s_vrFrameNo - s_gunStageFrame[held] <= 2) {
 						// Steadying, and the gun hand lets go: the gun stays where it is, in the support hand
 						// (Daniel, 2026-10-22). It used to pivot into that hand's own grip -- a jump.
 						VR_ForegripCarryBegin(1 - held, s_gunStageP[held], s_gunStageR[held], s_gunStageF[held]);
@@ -1943,10 +1983,10 @@ static void vr_update_holster_display(const view_data* view, const short visible
 				vr_weapon_local_to_world(wp, W, fg->x, fg->y, fg->z, target);
 				const float gx = pos[0]-target[0], gy = pos[1]-target[1], gz = pos[2]-target[2];
 				const float gd2 = gx*gx + gy*gy + gz*gz, gr = fg->radius * W;
-				if (gd2 <= gr*gr && gd2 < bestD2) continue;
-				float pd2 = 0.f;
-				if (vr_nearest_dispensing_pouch(view, hand, pos[0], pos[1], pos[2], &pd2) >= 0 && pd2 < bestD2) continue;
+				const bool pairDraw = visible[slot] == hs.primary && hs.primaryCount < 2 && weapon_is_twofisted(visible[slot]);
+				if (gd2 <= gr*gr && !pairDraw && gd2 < bestD2) continue;
 			}
+			if (vr_hand_may_take_ammo(hs, hand) && vr_pouch_wins(view, hand, pos[0], pos[1], pos[2], slot, bestD2)) continue;
 			hover[hand] = slot;
 		}
 	}
@@ -1985,6 +2025,17 @@ static void render_vr_holstered_weapons(view_data* view)
 	vr_room_dir_to_world(body, body.right, bRight);
 	vr_room_dir_to_world(body, body.up,    bUp);
 
+	// Which hands still hold a weapon type. Both hands' last-drawn poses are equally recent when this runs
+	// (they were drawn before the frame counter advanced), so the hand that put a weapon back is told apart
+	// from one still holding the same type -- the other half of a pistol pair -- by this, not by its snapshot.
+	vr_hands_state hands;
+	vr_get_hands_state(hands);
+	auto handHolds = [&](int h, short w) {
+		if (hands.primary == w && hands.primaryCount >= 2) return true;
+		if (hands.primary == w && hands.heldHand == h) return true;
+		return hands.offhand == w && hands.heldHand >= 0 && 1 - hands.heldHand == h;
+	};
+
 	for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot) {
 		const short wt = visible[slot];     // already excludes pouches and whatever the hands hold
 		if (wt == NONE) continue;
@@ -2004,12 +2055,18 @@ static void render_vr_holstered_weapons(view_data* view)
 		{
 			const vr_pose_snap& hs = s_holsterSnap[slot];
 			if (!(hs.wt == wt && s_vrFrameNo - hs.frame <= 1) && wt >= 0 && wt < MAXIMUM_NUMBER_OF_WEAPONS) {
-				for (int h = 0; h < 2; ++h)
-					if (vr_snap_just_left(s_handSnap[h][wt], wt)) {
+				// The hand on this slot's side first: both of a pair let go together put back two guns in one
+				// frame, and each must fly from its own hand, not both from the left one (they swapped).
+				const int side = vr_holster_slot_side(slot);
+				const int first = side == 0 ? 0 : 1;
+				for (int i = 0; i < 2; ++i) {
+					const int h = i == 0 ? first : 1 - first;
+					if (!handHolds(h, wt) && vr_snap_just_left(s_handSnap[h][wt], wt)) {
 						vr_swing_start(s_holsterSwing[slot], s_handSnap[h][wt]);
 						s_holsterLastHand[slot] = h;
 						break;
 					}
+				}
 			}
 		}
 
@@ -2130,8 +2187,13 @@ static short vr_pouch_ammo_type(int pouchSlot, int reachingHand)
 	if (reachingHand < 0 || reachingHand > 1) return NONE;
 	const int weaponHand = vr_gun_hand_for_loading(reachingHand);
 	short wt = NONE, copy = 0;
-	if (!vr_hand_gun(current_player_index, weaponHand, &wt, &copy)) return NONE;
-	if (!s_vrWeaponPose[weaponHand].valid) return NONE;
+	if (!vr_hand_gun(current_player_index, weaponHand, &wt, &copy) || !s_vrWeaponPose[weaponHand].valid) {
+		// Weapon select: no gun in the other hand, but we know what you are carrying -- the pouches hold the
+		// chosen weapon's ammo, so a grip there always gets a magazine, whatever the hands hold (Daniel,
+		// 2026-11-25: quick-swapping pistols, a reach for a mag came back empty).
+		if (!VR_WeaponSelectModeActive() || s_wsSelected == NONE) return NONE;
+		wt = s_wsSelected;
+	}
 	if (wt == NONE || VR_WeaponUsesSpinReload(wt)) return NONE;   // shotgun reloads by spinning
 
 	const short primaryAmmo = get_player_weapon_ammo_type(current_player_index, wt, _primary_weapon);
@@ -2161,7 +2223,10 @@ static int vr_nearest_dispensing_pouch(const view_data* view, int hand, float hx
 		vr_holster_anchor ha; VR_GetHolsterAnchorForPlayer(slot, VR_EyeHeightM(), &ha);
 		const float dx = hx - c[0], dy = hy - c[1], dz = hz - c[2];
 		const float d2 = dx*dx + dy*dy + dz*dz;
-		const float r = ha.radius * W;
+		// Reached for more generously than the anchor's radius says (Daniel, 2026-11-25: magazines were being
+		// missed). In code rather than the MML so a player's own saved pouch placement gets it too.
+		const float kPouchReach = 1.35f;
+		const float r = ha.radius * kPouchReach * W;
 		if (d2 > r * r) continue;
 		if (best < 0 || d2 < bestD2) { best = slot; bestD2 = d2; }
 	}
@@ -3134,6 +3199,106 @@ static void vr_rocket_diag(const vr_well& wl, float W, int hand, const float pos
 // A magazine seated during this frame's update. The first eye drew the gun BEFORE the update (magazine part
 // hidden, still out) and draws the hands after it (magazine gone from the hand), so for that one eye it was
 // nowhere -- a one-frame flash (Daniel, 2026-10-10). render_vr_hand_visuals draws it at the seat for that eye.
+// ---- hand poses (<vr_hand_pose>, vr_weapons.h) ------------------------------------------------------------
+// Each hand shows a pose -- a frame, or a point along a track of baked frames -- picked by what the hand is
+// doing. A change of pose blends from the frame the hand was nearest to into the new pose over its blend_ms.
+// The shader blends only TWO frames, so during a blend the target is its nearest frame; once the blend is done
+// an analog-driven pose follows its input between the two neighbouring frames (a pop of at most half a step).
+struct vr_hand_pose_sample { int a = 0, b = -1; float mix = 0.f; };
+struct vr_hand_pose_state {
+	int      state = -1; short weapon = NONE;    // what the hand was last doing
+	int      fromFrame = 0;                       // nearest frame when the pose changed
+	uint64_t blendStartMs = 0; float blendMs = 0.f;
+	uint64_t seatStartMs = 0; bool seatOn = false;
+	uint32_t frameNo = 0xffffffffu;               // s_vrFrameNo the cached sample is for (both eyes agree)
+	vr_hand_pose_sample cur;
+};
+static vr_hand_pose_state s_handPoseState[2];
+
+static void vr_hand_pose_seat_event(int hand)
+{
+	if (hand < 0 || hand > 1 || !VR_GetHandPose(VR_HAND_POSE_SEAT, NONE)) return;
+	s_handPoseState[hand].seatOn = true;
+	s_handPoseState[hand].seatStartMs = machine_tick_count();
+}
+
+static int vr_hand_sample_nearest(const vr_hand_pose_sample& s) { return (s.b >= 0 && s.mix >= 0.5f) ? s.b : s.a; }
+
+// Where along a pose's track the hand is, u in 0..1.
+static vr_hand_pose_sample vr_hand_track_sample(const vr_hand_pose& p, float u)
+{
+	vr_hand_pose_sample s;
+	if (u < 0.f) u = 0.f;
+	if (u > 1.f) u = 1.f;
+	if (p.frame_count <= 1) { s.a = p.frame; return s; }
+	const float x = u * float(p.frame_count - 1);
+	int i = int(x); if (i > p.frame_count - 2) i = p.frame_count - 2;
+	s.a = p.frame + i; s.b = s.a + 1; s.mix = x - float(i);
+	if (s.mix <= 0.f) { s.b = -1; s.mix = 0.f; }
+	return s;
+}
+
+static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
+{
+	vr_hand_pose_state& ps = s_handPoseState[hand];
+	if (ps.frameNo == s_vrFrameNo) return ps.cur;   // second eye: same pose as the first
+	ps.frameNo = s_vrFrameNo;
+	const uint64_t now = machine_tick_count();
+
+	// What is the hand doing? (Same tests as vr_hand_pose_on_gun for the support hand.)
+	const int held = VR_GetHeldWeaponHand();
+	int state = VR_HAND_POSE_IDLE; short weapon = NONE;
+	if (VR_GetHandMagazine(hand) != NONE) state = VR_HAND_POSE_MAG;
+	else if (held >= 0 && held == 1 - hand && (VR_IsSupportGripActive() || VR_IsForegripCarry()) &&
+	         s_vrWeaponPose[held].valid && vr_get_offhand_weapon(current_player_index) == NONE) {
+		state = VR_HAND_POSE_STEADY; weapon = s_vrWeaponPose[held].weapon_type;
+	} else if (s_vrWeaponPose[hand].valid && s_vrWeaponPose[hand].weapon_type != NONE &&
+	           !(VR_IsForegripCarry() && hand == held)) {
+		state = VR_HAND_POSE_GRIP; weapon = s_vrWeaponPose[hand].weapon_type;
+	}
+	const vr_hand_pose* seat = VR_GetHandPose(VR_HAND_POSE_SEAT, NONE);
+	float seatU = 0.f;
+	if (ps.seatOn && seat) {
+		const float t = float(now - ps.seatStartMs);
+		if (t < seat->hold_ms) { state = VR_HAND_POSE_SEAT; weapon = NONE; seatU = seat->hold_ms > 0.f ? t / seat->hold_ms : 1.f; }
+		else ps.seatOn = false;
+	}
+
+	const vr_hand_pose* pose = VR_GetHandPose(state, weapon);
+	if (!pose) pose = VR_GetHandPose(VR_HAND_POSE_IDLE, NONE);
+	vr_hand_pose_sample target;               // no poses at all: frame 0, the old fist
+	if (pose) {
+		float u = 1.f;
+		if (pose->drive == VR_HAND_DRIVE_STICK) {
+			// the non-dominant thumbstick, pushed forward (a test input for scrubbing a track by hand)
+			const int offHand = VR_Settings()->dominantHand ? 1 : 0;
+			float sy = 0.f;
+			VR_GetRawHandInput(offHand, nullptr, &sy, nullptr, nullptr, nullptr);
+			u = sy;
+		} else if (pose->drive != VR_HAND_DRIVE_NONE) {
+			float trig = 0.f, grip = 0.f;
+			VR_GetRawHandInput(hand, nullptr, nullptr, &trig, &grip, nullptr);
+			u = pose->drive == VR_HAND_DRIVE_GRIP ? grip : trig;
+		} else if (state == VR_HAND_POSE_SEAT) u = seatU;
+		target = vr_hand_track_sample(*pose, u);
+	}
+
+	if (state != ps.state || weapon != ps.weapon) {
+		ps.fromFrame    = ps.state < 0 ? target.a : vr_hand_sample_nearest(ps.cur);
+		ps.blendStartMs = now;
+		ps.blendMs      = (ps.state < 0 || !pose) ? 0.f : pose->blend_ms;
+		ps.state = state; ps.weapon = weapon;
+	}
+	const float t = ps.blendMs > 0.f ? float(now - ps.blendStartMs) / ps.blendMs : 1.f;
+	if (t < 1.f && state != VR_HAND_POSE_SEAT) {
+		const float e = t * t * (3.f - 2.f * t);
+		ps.cur.a = ps.fromFrame; ps.cur.b = vr_hand_sample_nearest(target); ps.cur.mix = e;
+	} else {
+		ps.cur = target;   // a seat plays its own track from its first frame, no blend in
+	}
+	return ps.cur;
+}
+
 struct vr_seat_ghost { bool on; int well; short rounds; };
 static vr_seat_ghost s_seatGhost[2] = { { false, -1, 0 }, { false, -1, 0 } };
 
@@ -3143,6 +3308,7 @@ static void vr_seat_hand_mag(int hand, const vr_well& wl, short mag)
 	vr_slide_log("SEAT hand=%d weapon=%d well=%d", hand, (int)wl.weapon, wl.which);
 	const short magRounds = VR_GetHandMagazineRounds(hand);
 	s_seatGhost[hand].on = true; s_seatGhost[hand].well = wl.which; s_seatGhost[hand].rounds = magRounds;
+	vr_hand_pose_seat_event(hand);
 	VR_SetHandMagazine(hand, NONE);
 	s_slideWell[hand] = -1;
 	s_slideAuto[hand] = false;
@@ -3816,7 +3982,8 @@ static bool s_vrHandDrewFist[2] = { false, false };
 // in-hand weapon sprite scale; otherwise the sprite is drawn at its true world size.
 static void vr_draw_shape_at(view_data* view, short coll, short seq, short lowShape,
                              const float pos[3], const float wr[3], const float wu[3], const float wf[3],
-                             bool flipH, bool weaponSized, float sizeScale, float shadeScale = 1.0f)
+                             bool flipH, bool weaponSized, float sizeScale, float shadeScale = 1.0f,
+                             int md3Frame = 0, float md3Mix = 0.f, int md3Next = -1)
 {
 	shape_information_data* si = extended_get_shape_information(coll, lowShape);
 	bitmap_definition* bmp = nullptr; void* shade = nullptr;
@@ -3849,7 +4016,7 @@ static void vr_draw_shape_at(view_data* view, short coll, short seq, short lowSh
 	OGL_ModelData* mdl = (allModels && !allModels->empty()) ? &(*allModels)[0] : nullptr;
 	if (mdl) {
 		OGL_RenderVRWeaponModel(rect, coll, 0, mdl, pos[0], pos[1], pos[2], wr, wu, wf,
-		                        false, 0, 0.f, -1);
+		                        false, md3Frame, md3Mix, md3Next);
 		return;
 	}
 
@@ -4177,6 +4344,7 @@ static bool vr_weapon_for_ammo(short ammo, int preferHand, short* weapon, int* w
 	if (preferHand >= 0 && preferHand < 2 && s_vrWeaponPose[preferHand].valid &&
 	    s_vrWeaponPose[preferHand].weapon_type != NONE && check(s_vrWeaponPose[preferHand].weapon_type))
 		return true;
+	if (VR_WeaponSelectModeActive() && s_wsSelected != NONE && check(s_wsSelected)) return true;   // no gun in hand
 	for (short wt = 0; wt < short(MAXIMUM_NUMBER_OF_WEAPONS); ++wt)
 		if (check(wt)) return true;
 	return false;
@@ -4232,7 +4400,8 @@ static bool vr_mag_has_mesh(short weapon, int which)
 }
 
 static bool vr_draw_mag_mesh(view_data* view, short weapon, int which, int gunHand, int rounds,
-                             const float top[3], const float right[3], const float down[3], const float fwd[3])
+                             const float top[3], const float right[3], const float down[3], const float fwd[3],
+                             bool inGunFrame = false)
 {
 	if (!s_vrMagMeshes || weapon == NONE || which < 0 || which > 1) return false;
 	short coll = NONE, shape = NONE, low = NONE;
@@ -4241,6 +4410,17 @@ static bool vr_draw_mag_mesh(view_data* view, short weapon, int which, int gunHa
 	vector<OGL_ModelData>* all = OGL_GetAllModels(coll, shape, seq);
 	if (!all || all->empty()) return false;
 	OGL_ModelData* mdl = &(*all)[0];
+	// inGunFrame: a magazine still hanging in the gun in gunHand -- drawn from the model and animation frame
+	// the gun itself was just drawn with, so it moves with the gun's firing kick.
+	int mdFrame = 0, mdNext = -1; float mdMix = 0.f;
+	if (inGunFrame && gunHand >= 0 && gunHand < 2) {
+		const vr_gun_draw_frame& gd = s_vrGunDrawFrame[gunHand];
+		if (gd.mdl && s_vrFrameNo - gd.frameNo <= 3) {
+			OGL_ModelData* gm = const_cast<OGL_ModelData*>(gd.mdl);
+			const vr_model_parts& gp = vr_get_model_parts(gm);
+			if (gp.any && !gp.magF[which].empty()) { mdl = gm; mdFrame = gd.frame; mdNext = gd.next; mdMix = gd.mix; }
+		}
+	}
 	const vr_model_parts& p = vr_get_model_parts(mdl);
 	if (!p.any || p.magF[which].empty()) return false;
 
@@ -4275,7 +4455,7 @@ static bool vr_draw_mag_mesh(view_data* view, short weapon, int which, int gunHa
 	vr_mag_part_matrix(weapon, which, gunHand, rect, top, right, up, fwd, M);
 	OGL_SetVRWeaponModelParts(F.data(), C.data(), (int)F.size());
 	OGL_SetVRWeaponModelMatrix(M);
-	OGL_RenderVRWeaponModel(rect, coll, 0, mdl, top[0], top[1], top[2], right, up, fwd, false, 0, 0.f, -1);
+	OGL_RenderVRWeaponModel(rect, coll, 0, mdl, top[0], top[1], top[2], right, up, fwd, false, mdFrame, mdMix, mdNext);
 	OGL_SetVRWeaponModelMatrix(nullptr);
 	OGL_ClearVRWeaponModelParts();
 	return true;
@@ -4827,13 +5007,14 @@ static void render_vr_hand_visuals(view_data* view)
 		vr_hand_draw_pose(bf, hand, dp, dr, du, df);
 
 		if (haveFist && !s_vrHandDrewFist[hand]) {
-			// The fist model is authored the opposite way round from the guns, so it mirrors on the RIGHT
-			// hand where a gun mirrors on the left. The same fist.md3 ships in all three scenarios, so the
-			// rule is the same everywhere -- Marathon 1's <left_handed_weapon name="fist"> is about the stock
-			// 2D fist sprite and must NOT apply here (honouring it flipped M1's fists, 2026-09-28).
-			// Confirmed on device for M2 (right hand mirrored, 2026-09-27).
-			const bool flip = (hand == 1);
-			vr_draw_shape_at(view, fColl, fSeq, fLow, dp, dr, du, df, flip, true, 1.0f);
+			// The fist model is a RIGHT hand, like the guns are right-handed, so it mirrors on the LEFT hand.
+			// (Until 2026-12-05 the shipped fist.md3 was an X-mirrored export -- a left hand -- and this rule
+			// was inverted to suit it; the re-exported rigged fist is a true right hand.) The same fist.md3
+			// ships in all three scenarios, so the rule is the same everywhere -- Marathon 1's
+			// <left_handed_weapon name="fist"> is about the stock 2D fist sprite and must NOT apply here.
+			const bool flip = (hand == 0);
+			const vr_hand_pose_sample hp = vr_hand_pose_for_frame(hand);
+			vr_draw_shape_at(view, fColl, fSeq, fLow, dp, dr, du, df, flip, true, 1.0f, 1.0f, hp.a, hp.mix, hp.b);
 		}
 
 		// Just seated this frame (first eye only -- the second eye's gun already has it in).
@@ -4926,8 +5107,9 @@ static void render_vr_hand_visuals(view_data* view)
 
 	// ---- what each pouch will hand out -----------------------------------------------------------
 	// Only shown when it would actually dispense something for the gun in your primary hand, so an
-	// empty pouch (or one with nothing for this weapon) is simply empty.
-	if (held >= 0) {
+	// empty pouch (or one with nothing for this weapon) is simply empty. With weapon select on they always
+	// hold the chosen weapon's ammo, gun in hand or not (vr_pouch_ammo_type), so they always show it.
+	if (held >= 0 || (VR_WeaponSelectModeActive() && s_wsSelected != NONE)) {
 		float bR[3], bU[3], bF[3];
 		vr_room_dir_to_world(bf, bf.right, bR);
 		vr_room_dir_to_world(bf, bf.up,    bU);
@@ -5016,7 +5198,8 @@ static void render_vr_hand_visuals(view_data* view)
 			if (s_vrMagAsBox) {
 				const float down[3] = { -wl.ins[0], -wl.ins[1], -wl.ins[2] };
 				if (!vr_draw_mag_mesh(view, wl.weapon, wl.which, wl.hand,
-				                      VR_GetLooseMagRounds(wl.weapon, wl.which, wl.copy), mp, wl.magRight, down, wl.magFwd))
+				                      VR_GetLooseMagRounds(wl.weapon, wl.which, wl.copy), mp, wl.magRight, down, wl.magFwd,
+				                      true))
 					vr_draw_mag_box(bf.W, wl.mag, mp, wl.magRight, down, wl.magFwd, 1.0f, 0.5f, 0.05f);   // orange: loose
 			} else {
 				vr_draw_item_at(view, get_player_weapon_ammo_type(current_player_index, wl.weapon,
@@ -6637,11 +6820,23 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 			if (vrPhysical && itemWeapon >= 0 && itemWeapon < MAXIMUM_NUMBER_OF_WEAPONS) {
 				vr_pose_snap& snap = s_handSnap[hand][itemWeapon];
 				if (!(snap.wt == itemWeapon && s_vrFrameNo - snap.frame <= 1)) {
-					for (int slot = 0; slot < VR_HOLSTER_COUNT; ++slot)
-						if (vr_snap_just_left(s_holsterSnap[slot], itemWeapon)) {
-							vr_swing_start(s_handSwing[hand], s_holsterSnap[slot]);
-							break;
+					// The holster on this hand's side first: both grips closed together empty both hips in
+					// one frame, and each gun must fly from its own hip, not both from the first slot (they
+					// swapped). Then the centre line, then the far side.
+					int from = -1;
+					for (int pass = 0; pass < 3 && from < 0; ++pass)
+						for (int slot = 0; slot < VR_HOLSTER_COUNT && from < 0; ++slot) {
+							const int side = vr_holster_slot_side(slot);
+							if ((pass == 0 && side != hand) || (pass == 1 && side != -1) ||
+							    (pass == 2 && (side == hand || side == -1))) continue;
+							// Including a holster still showing it this frame: the hands draw BEFORE the holsters
+							// update, so on a gun's first frame in the hand its own hip has not emptied yet. Only
+							// accepting hips already empty, the first hand of a pair got no swing and the second
+							// took the first one's hip (2026-11-25).
+							const vr_pose_snap& hsn = s_holsterSnap[slot];
+							if (hsn.wt == itemWeapon && s_vrFrameNo - hsn.frame <= 3) from = slot;
 						}
+					if (from >= 0) vr_swing_start(s_handSwing[hand], s_holsterSnap[from]);
 				}
 				const float p[3] = { cwx, cwy, cwz_slid };
 				vr_snap_set(snap, itemWeapon, p, wrx, wup_mdl, wfwd_mdl);
@@ -6690,6 +6885,11 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 		if (weaponMdl && weaponMdl->SpecificFrame >= 0 &&
 		    weaponMdl->SpecificFrame != display_data.Frame)
 			weaponMdl = nullptr;
+		// Normal (non-physical) mode, 3D fist: the sprite-derived flip above was tuned to the old mirrored
+		// (left-hand) fist.md3. The re-exported fist is a true right hand (2026-12-05), so the model needs
+		// the opposite mirror. Physical mode draws fists elsewhere; the 2D sprite path is untouched.
+		if (weaponMdl && !vrPhysical && itemWeapon == _weapon_fist)
+			rect.flip_horizontal = !rect.flip_horizontal;
 		auto md3Params = [&](OGL_ModelData* mdl, int& frame, float& mix, int& next) {
 			int rawFrame = display_data.Frame;
 			int rawNext  = display_data.NextFrame;
@@ -6735,6 +6935,10 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 				weaponMdl, cwx, cwy, cwz_slid, wrx, wup_mdl, wfwd_mdl, isStaticWpn,
 				pFrame, pMix, pNext);
 		if (gunParts) OGL_ClearVRWeaponModelParts();
+		if (renderedAs3D && hand >= 0 && hand < 2) {
+			vr_gun_draw_frame& gd = s_vrGunDrawFrame[hand];
+			gd.mdl = weaponMdl; gd.frame = pFrame; gd.next = pNext; gd.mix = pMix; gd.frameNo = s_vrFrameNo;
+		}
 		s_cachedPartF = gunParts ? gunPartF : std::vector<int>();
 		s_cachedPartC = gunParts ? gunPartC : std::vector<int>();
 		if (renderedAs3D) {
@@ -6851,6 +7055,8 @@ static void render_vr_weapon_sprites_3d(view_data* view)
 				wrx, wup_mdl, wfwd_mdl, s_cachedWpnIsStatic, s_cachedMd3Frame);
 			OGL_ClearVRWeaponModelParts();
 			if (handHasIt && s_cachedWpnHand >= 0 && s_cachedWpnHand < 2) {
+				vr_gun_draw_frame& gd = s_vrGunDrawFrame[s_cachedWpnHand];
+				gd.mdl = s_cachedWpnModel; gd.frame = s_cachedMd3Frame; gd.next = -1; gd.mix = 0.f; gd.frameNo = s_vrFrameNo;
 				vr_weapon_pose& wp = s_vrWeaponPose[s_cachedWpnHand];
 				wp.valid       = true;
 				wp.weapon_type = s_cachedWpnType;

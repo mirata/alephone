@@ -80,9 +80,6 @@ Feb 20, 2002 (Woody Zenfell):
 #include <string.h>
 #include <stdlib.h>
 #include <cmath>   // std::sqrt (VR net block aim quantization)
-#if defined(__ANDROID__)
-#include <android/log.h>   // TEMP A1MOVE movement-stutter diagnostic
-#endif
 
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -1562,13 +1559,47 @@ uint32 parse_keymap(void)
 
 	  // VR physical weapons: a hand gripped near an occupied body holster selects that weapon.
 	  // Routed through the same hotkey encoding a number key uses (see VR_SetHolsterGrabRequest).
+	  static bool  s_vrSeqFromGrab = false;   // the sequence in flight was a holster grab / let-go
+	  static short s_vrSeqOrder    = NONE;    // ...and the hotkey it is sending
 	  if (!hotkey_sequence[0])
 	  {
+		  s_vrSeqFromGrab = false;
 		  short grabbed = NONE;
 		  if (VR_TakeHolsterGrabRequest(&grabbed))
 		  {
 			  const short order = get_weapon_ordering_index(grabbed);
-			  if (order != NONE) encode_hotkey_sequence(order);
+			  if (order != NONE) { encode_hotkey_sequence(order); s_vrSeqFromGrab = true; s_vrSeqOrder = order; }
+		  }
+	  }
+	  else if (s_vrSeqFromGrab)
+	  {
+		  // A new grab while the last one is still being sent (one hand lets go -- fist -- and the other grips
+		  // the pistol a moment later): retarget the rest of the sequence rather than queueing behind it.
+		  // Queued, the fist went through first and the pistol was raised again -- a double draw (Daniel,
+		  // 2026-11-25). Every sequence starts with the same marker tick, so whatever is left to send can be
+		  // swapped for the new weapon's, as long as the group tick has not gone out with a different group.
+		  short grabbed = NONE;
+		  if (VR_TakeHolsterGrabRequest(&grabbed))
+		  {
+			  const short order = get_weapon_ordering_index(grabbed);
+			  const uint32_t saved[3] = { hotkey_sequence[0], hotkey_sequence[1], hotkey_sequence[2] };
+			  const int left = (saved[0] != 0) + (saved[1] != 0) + (saved[2] != 0);
+			  bool done = false;
+			  if (order != NONE) {
+				  encode_hotkey_sequence(order);
+				  const uint32_t fresh[3] = { hotkey_sequence[0], hotkey_sequence[1], hotkey_sequence[2] };
+				  if (left == 3) { done = true; }
+				  else if (left == 2) { hotkey_sequence[0] = fresh[1]; hotkey_sequence[1] = fresh[2]; hotkey_sequence[2] = 0; done = true; }
+				  else if (left == 1 && s_vrSeqOrder != NONE && s_vrSeqOrder / 4 == order / 4) {
+					  hotkey_sequence[0] = fresh[2]; hotkey_sequence[1] = hotkey_sequence[2] = 0; done = true;
+				  }
+				  if (done) s_vrSeqOrder = order;
+			  }
+			  if (!done) {
+				  // Too late to retarget: finish the old one, then send this.
+				  hotkey_sequence[0] = saved[0]; hotkey_sequence[1] = saved[1]; hotkey_sequence[2] = saved[2];
+				  if (order != NONE) VR_SetHolsterGrabRequest(grabbed);
+			  }
 		  }
 	  }
 
@@ -1724,51 +1755,6 @@ uint32 parse_keymap(void)
 		  } else if (s_turnStickGesture == kTurnStickIdle) {
 			  mapZoomArmed = true;
 		  }
-	  }
-
-	  // TEMP DIAGNOSTIC (2026-11-14): "full-forward stick sometimes stutters/stops". One line per tick
-	  // (logcat tag A1MOVE) while the move stick is deflected, plus the tick it's released. Columns:
-	  //   dt   = us since the previous parse_keymap (tick cadence; a big gap = a frame/tick stall)
-	  //   stk  = raw routed move stick x,y   an = deadzoned analog strafe,forward
-	  //   F/B/L/R/run = final action flags   kb = locomotion freeze (console|magwell|wristTune&&wristHud)
-	  //   term/net    = terminal mode / networked
-	  //   vel  = physics velocity, perp (as of the last tick)   dpos = location moved since last tick (WU)
-	  //   hm   = room-scale head move this tick (WU)
-	  if (VR_IsActive())
-	  {
-		  static uint64_t s_dbgLastUs = 0;
-		  static world_point3d s_dbgLastLoc = {0, 0, 0};
-		  static bool s_dbgWasActive = false;
-		  const uint64_t nowUs = machine_tick_count_us();
-		  float mx = 0, my = 0, ast = 0, afw = 0, hmx = 0, hmy = 0;
-		  VR_GetMove(&mx, &my);
-		  VR_GetAnalogMove(&ast, &afw);
-		  VR_GetHeadMove(&hmx, &hmy);
-		  const bool active = (std::fabs(mx) > 0.15f || std::fabs(my) > 0.15f);
-		  if (active || s_dbgWasActive)
-		  {
-			  const world_point3d loc = local_player->location;
-			  const int ddx = loc.x - s_dbgLastLoc.x, ddy = loc.y - s_dbgLastLoc.y;
-			  __android_log_print(ANDROID_LOG_INFO, "A1MOVE",
-				  "t=%d dt=%lluus stk=%.2f,%.2f an=%.2f,%.2f F%d B%d L%d R%d run%d abs%d kb=%d(c%d m%d w%d/%d) term%d net%d "
-				  "vel=%d,%d dpos=%d,%d(%.0f) hm=%.1f,%.1f facing=%d%s",
-				  (int)dynamic_world->tick_count, (unsigned long long)(nowUs - s_dbgLastUs),
-				  mx, my, ast, afw,
-				  (flags & _moving_forward) ? 1 : 0, (flags & _moving_backward) ? 1 : 0,
-				  (flags & _sidestepping_left) ? 1 : 0, (flags & _sidestepping_right) ? 1 : 0,
-				  (flags & _run_dont_walk) ? 1 : 0, (flags & _absolute_position_mode) ? 1 : 0,
-				  (VR_InGameKeyboardActive() || VR_GetMagwellTuneMode() || (VR_WristTuningOn() && VR_WristHudActive())) ? 1 : 0,
-				  VR_InGameKeyboardActive() ? 1 : 0, VR_GetMagwellTuneMode() ? 1 : 0,
-				  VR_WristTuningOn() ? 1 : 0, VR_WristHudActive() ? 1 : 0,
-				  player_in_terminal_mode(local_player_index) ? 1 : 0, game_is_networked ? 1 : 0,
-				  (int)local_player->variables.velocity, (int)local_player->variables.perpendicular_velocity,
-				  ddx, ddy, std::sqrt((float)ddx * ddx + (float)ddy * ddy),
-				  hmx, hmy, (int)local_player->facing,
-				  active ? "" : " RELEASED");
-		  }
-		  s_dbgWasActive = active;
-		  s_dbgLastUs = nowUs;
-		  s_dbgLastLoc = local_player->location;
 	  }
 #endif
     } // if(get_keyboard_controller_status())

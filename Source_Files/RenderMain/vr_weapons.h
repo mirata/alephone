@@ -72,6 +72,44 @@ float VR_GetWeaponSpreadScale(short weapon_type);
 void VR_GetWeaponTwoHandedOffset(short weapon_type, float* pitch_deg, float* yaw_deg);
 
 // ---------------------------------------------------------------------------------------------
+// HAND POSES (<vr_hand_pose>) -- which frames of the hand model (fist.md3) to show in each hand state.
+//
+// MD3 has no bones: pose the rig in Blender and bake each pose into frames of the one MD3. A pose is a
+// single frame, or a TRACK of frame_count consecutive frames (e.g. fist -> fully open in 6 steps). The
+// GPU blends only between two NEIGHBOURING frames of a track, so bake enough steps (every ~15-20 degrees
+// of finger curl) that the straight-line vertex blend between them can't be seen (tools/md3_pose_check.py
+// measures it). Frame numbers count from 0 = the first exported frame.
+//
+//   pose="idle|grip|steady|mag|seat"   which hand state (see below)
+//   weapon="pistol"                    optional: only for this weapon (grip/steady); else any weapon
+//   frame="7"                          first frame of the pose
+//   frame_count="6"                    frames in the track (default 1)
+//   drive="none|grip|trigger|stick"    what positions the hand along the track: the controller's analog
+//                                      grip / trigger value 0..1, or stick = the NON-DOMINANT thumbstick's
+//                                      forward push 0..1 (a test input: it also walks you forward)
+//                                      (default none = the track's LAST frame,
+//                                      or with hold_ms on a transient pose, played first -> last)
+//   blend_ms="100"                     transition into this pose (default 100)
+//   hold_ms="250"                      (seat) how long the transient pose lasts (default 250)
+//
+// States: idle = empty hand; grip = holding a gun by its handle; steady = support hand on a gun;
+//         mag = holding a magazine; seat = just clicked a magazine in (transient, then back).
+// A state with no entry falls back to idle; no idle entry = frame 0 (the old fist).
+enum { VR_HAND_POSE_IDLE, VR_HAND_POSE_GRIP, VR_HAND_POSE_STEADY, VR_HAND_POSE_MAG, VR_HAND_POSE_SEAT,
+       VR_HAND_POSE_COUNT };
+enum { VR_HAND_DRIVE_NONE, VR_HAND_DRIVE_GRIP, VR_HAND_DRIVE_TRIGGER, VR_HAND_DRIVE_STICK };
+struct vr_hand_pose {
+	int   frame       = 0;
+	int   frame_count = 1;
+	int   drive       = VR_HAND_DRIVE_NONE;
+	float blend_ms    = 100.f;
+	float hold_ms     = 250.f;
+};
+// The pose for this state with this weapon (NONE = no weapon): weapon-specific entry, else the state's
+// any-weapon entry, else nullptr.
+const vr_hand_pose* VR_GetHandPose(int state, short weapon_type);
+
+// ---------------------------------------------------------------------------------------------
 // PHYSICAL WEAPONS (experimental mode) -- see docs/VR_PHYSICAL_WEAPONS.md
 //
 // Aleph One's model loader has no MD3 tag/attachment support (Model3D.h), so every point where a

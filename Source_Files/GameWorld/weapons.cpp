@@ -1354,15 +1354,19 @@ bool vr_raise_second_weapon(short player_index)
 		return false;
 
 	struct player_data *player = get_player_data(player_index);
-	if (player->items[definition->item_type] <= 1) return false;   // only carrying one
+	if (player->items[definition->item_type] <= 1) return false;
 
 	struct weapon_data *weapon = get_player_current_weapon(player_index);
 	const short which = PRIMARY_WEAPON_IS_VALID(weapon) ? _secondary_weapon : _primary_weapon;
-	if (PRIMARY_WEAPON_IS_VALID(weapon) && SECONDARY_WEAPON_IS_VALID(weapon)) return false;  // both up
+	if (PRIMARY_WEAPON_IS_VALID(weapon) && SECONDARY_WEAPON_IS_VALID(weapon)) return false;
 
 	struct trigger_definition *trigger_definition =
 		get_trigger_definition(player_index, player_weapons->current_weapon, which);
-	if (!(weapon->triggers[which].rounds_loaded ||
+	// VR weapon handling: an empty gun comes off the holster empty and is reloaded by hand, so it can always
+	// be drawn -- refusing it with no spare magazines left the hand empty at the hip (Daniel, 2026-11-24).
+	const bool manualReload = VR_PhysicalWeaponsActive() && VR_WeaponNeedsManualReload(player_weapons->current_weapon);
+	if (!manualReload &&
+	    !(weapon->triggers[which].rounds_loaded ||
 	      trigger_definition->ammunition_type == NONE ||
 	      player->items[trigger_definition->ammunition_type] > 0))
 		return false;

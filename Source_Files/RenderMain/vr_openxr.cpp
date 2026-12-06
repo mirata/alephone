@@ -76,7 +76,6 @@ static inline int vrWeaponHand(int domHandFallback)
 }
 
 #define A1VR_LOG(...) __android_log_print(ANDROID_LOG_INFO, "A1VR", __VA_ARGS__)
-#define A1VR_LOG_TAG(tag, ...) __android_log_print(ANDROID_LOG_INFO, tag, __VA_ARGS__)   // TEMP A1STICK diagnostic
 #define XR_CHECK(call) do { XrResult _r = (call); if (XR_FAILED(_r)) A1VR_LOG("%s -> %d", #call, _r); } while (0)
 
 // EXT_sRGB_write_control: lets us store our already-sRGB content verbatim into the sRGB eye swapchain
@@ -1223,7 +1222,7 @@ namespace {
 		XrActionsSyncInfo si = { XR_TYPE_ACTIONS_SYNC_INFO };
 		si.countActiveActionSets = 1;
 		si.activeActionSets = &aas;
-		const XrResult syncRes = xrSyncActions(s_session, &si);
+		xrSyncActions(s_session, &si);
 
 		XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
 		XrActionStateVector2f v2 = { XR_TYPE_ACTION_STATE_VECTOR2F };
@@ -1231,20 +1230,7 @@ namespace {
 		XrActionStateBoolean bs = { XR_TYPE_ACTION_STATE_BOOLEAN };
 		for (int h = 0; h < 2; ++h) {
 			gi.action = s_stickAction[h];
-			const XrResult stRes = xrGetActionStateVector2f(s_session, &gi, &v2);
-			// TEMP DIAGNOSTIC (2026-11-14, A1STICK): every runtime sample of BOTH sticks while either is
-			// deflected -- separates a hardware/runtime dropout (raw value dips here, isActive stays 1,
-			// sync OK) from anything on our side (isActive 0 / sync error / stale lastChangeTime).
-			{
-				static bool s_dbgStickWas[2] = { false, false };
-				const bool on = std::fabs(v2.currentState.x) > 0.15f || std::fabs(v2.currentState.y) > 0.15f;
-				if (on || s_dbgStickWas[h])
-					A1VR_LOG_TAG("A1STICK", "h%d sync=%d get=%d act=%d chg=%d xy=%.3f,%.3f lct=%lld grip=%.2f trig=%.2f",
-						h, (int)syncRes, (int)stRes, (int)v2.isActive, (int)v2.changedSinceLastSync,
-						v2.currentState.x, v2.currentState.y, (long long)(v2.lastChangeTime / 1000000),
-						s_grip[h], s_trigger[h]);
-				s_dbgStickWas[h] = on;
-			}
+			xrGetActionStateVector2f(s_session, &gi, &v2);
 			s_stickX[h] = v2.currentState.x; s_stickY[h] = v2.currentState.y;
 			gi.action = s_triggerAction[h]; xrGetActionStateFloat(s_session, &gi, &f);
 			s_trigger[h] = f.currentState;
