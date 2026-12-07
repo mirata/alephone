@@ -2268,6 +2268,17 @@ struct vr_mag_dims
 	bool  palmUp;                 // held palm-up by its bottom (the measured hold), else stood up in the grip
 	bool  noseDown;               // gripped round its middle, its axis through the fist and nose down; goes in
 	                              // sideways, off the knuckles (rockets)
+	bool  inPalm;                 // palmUp, with its BASE seated in the palm (mag_hold="palm") rather than
+	                              // floating kDrumPalmGapM out from the controller
+	float holdAt;                 // stood up in the grip: where the fist holds it, a fraction of its length up
+	                              // from its base (<vr_magwell mag_hold_at=>); 0 = just its base in the fist
+	float tilt;                   // stood up in the grip: radians about the hand's right axis, + = top forward
+	float yaw;                    // ...and the hand turned about its long axis, radians, + = right hand turns right
+	float fwd;                    // ...and moved along the hand's forward, metres
+	float side;                   // ...and along its right, metres (+ = a right hand's right; mirrored for the left)
+	float palmFwd;                // base in the palm: moved along the hand's forward, metres
+	float palmLift;               // ...and along its up, metres
+	float palmIn, palmIndex;      // ...and into the palm / toward the index finger (the palm's own axes), metres
 };
 
 // ---- magazines falling away (visual only) ----------------------------------------------------
@@ -2502,8 +2513,18 @@ static vr_mag_dims vr_mag_dims_of(const vr_attach_point* mw)
 	d.depth  = mw->mag_depth  > 0.f ? mw->mag_depth  : 0.06f;
 	d.round  = mw->mag_round;
 	d.drum   = mw->mag_drum;
-	d.palmUp = (mw->mag_hold == 2) || (mw->mag_hold == 0 && d.drum);   // <vr_magwell mag_hold=>, else by shape
+	d.palmUp = (mw->mag_hold == 2) || (mw->mag_hold == 4) || (mw->mag_hold == 0 && d.drum);   // <vr_magwell mag_hold=>, else by shape
+	d.inPalm = (mw->mag_hold == 4);
 	d.noseDown = (mw->mag_hold == 3);
+	d.holdAt = (mw->mag_hold_at > 0.f && mw->mag_hold_at < 1.f) ? mw->mag_hold_at : 0.f;
+	d.tilt   = mw->mag_hold_tilt * 0.017453293f;   // degrees -> radians
+	d.yaw    = mw->mag_hold_yaw * 0.017453293f;
+	d.fwd    = mw->mag_hold_fwd;
+	d.side   = mw->mag_hold_side;
+	d.palmFwd = mw->mag_palm_fwd;
+	d.palmLift = mw->mag_palm_up;
+	d.palmIn    = mw->mag_palm_in;
+	d.palmIndex = mw->mag_palm_index;
 	// Round faces are round: a drum's face (length x width) and a canister's cross-section (width x
 	// depth) are always one diameter, whatever the numbers say.
 	if (d.drum)       d.width = d.length = 0.5f * (d.width + d.length);
@@ -2531,7 +2552,7 @@ static vr_mag_dims vr_mag_dims_for_ammo(short ammo)
 		for (int which = 0; which < 2; ++which)
 			if (get_player_weapon_ammo_type(current_player_index, wt, which ? _secondary_weapon : _primary_weapon) == ammo)
 				return vr_mag_dims_for_well(wt, which);
-	return vr_mag_dims{ 0.035f, 0.13f, 0.06f, false, false, false, false };
+	return vr_mag_dims{ 0.035f, 0.13f, 0.06f, false, false, false, false, false };
 }
 
 // The top of a magazine in a hand at pos, pointing along the hand's up.
@@ -2546,6 +2567,13 @@ static const float kDrumFace[3]  = {  0.320f, 0.870f, 0.375f };   // its round f
 static const float kDrumTopOffM[3] = { -0.059f, 0.009f, 0.123f };
 static const float kDrumHoldRefM = 0.20f;
 static const float kDrumPalmGapM = 0.035f;   // palm to the drum's bottom edge, along its axis
+// mag_hold="palm": where the magazine's base sits -- the centre of the fist model's palm, hand-local metres
+// (x right, y up, z forward; right hand, mirrored for the left). Measured off fist.md3 (palm-facing skin of
+// the wrist-weighted vertices, 2026-12-06), which is where the "mag_pistol" hand pose was fitted.
+static const float kMagPalmBaseM[3] = { 0.0045f, -0.0410f, -0.0256f };
+// A drum seated in the palm slides this far along its own axis (kDrumFace: pinky -> index), so it sits under
+// the index/middle fingers rather than back toward the pinky (Daniel, in headset, 2026-12-06).
+static const float kDrumPalmShiftM = 0.03f;
 
 // One of the drum-hold vectors for a hand, in hand-local coordinates (mirrored for the left hand).
 static void vr_drum_local(const float v[3], int hand, float out[3])
@@ -2618,6 +2646,23 @@ static void vr_capture_hold_later(int hand, const float top[3], const float r[3]
 	s_holdValid[hand] = false;
 }
 
+// A box magazine stood up in the grip: its up (toward its top), forward and right, hand-local (x right, y up,
+// z forward), tilted about the hand's right axis by md.tilt, then turned about its own long axis by md.yaw
+// (2026-12-07: the hand turned right on it = the magazine turned left in the hand; mirrored for the left
+// hand, as the fist model is). right may be null.
+static void vr_box_hold_local(const vr_mag_dims& md, int hand, float up[3], float fwd[3], float* right = nullptr)
+{
+	const float c = cosf(md.tilt), s = sinf(md.tilt);
+	up[0] = 0.f;  up[1] = c;   up[2] = s;
+	const float f0[3] = { 0.f, -s, c }, r0[3] = { 1.f, 0.f, 0.f };   // r0 x up = f0
+	const float th = hand == 0 ? md.yaw : -md.yaw;
+	const float cy = cosf(th), sy = sinf(th);
+	for (int k = 0; k < 3; ++k) {
+		fwd[k] = f0[k] * cy + r0[k] * sy;
+		if (right) right[k] = r0[k] * cy - f0[k] * sy;
+	}
+}
+
 // The direction a magazine held in this hand goes in (world): its grip-relative hold if it came out of a gun,
 // else the hand's up for a box magazine, the measured hold for a drum.
 static void vr_hand_mag_axis(const vr_mag_dims& md, int hand, const float wr[3], const float wu[3],
@@ -2625,7 +2670,7 @@ static void vr_hand_mag_axis(const vr_mag_dims& md, int hand, const float wr[3],
 {
 	if (hand >= 0 && hand < 2 && s_holdValid[hand]) { vr_hand_local_to_world(s_holdU[hand], wr, wu, wf, out); return; }
 	if (md.noseDown) { float ax[3]; vr_nose_hold(hand, wr, wu, wf, out, ax); return; }
-	if (!md.palmUp) { for (int k = 0; k < 3; ++k) out[k] = wu[k]; return; }
+	if (!md.palmUp) { float u[3], f[3]; vr_box_hold_local(md, hand, u, f); vr_hand_local_to_world(u, wr, wu, wf, out); return; }
 	float l[3];
 	vr_drum_local(kDrumTop, hand, l);
 	vr_hand_local_to_world(l, wr, wu, wf, out);
@@ -2648,6 +2693,25 @@ static void vr_hand_mag_top(float W, const vr_mag_dims& md, int hand, const floa
 		float l[3], w[3];
 		vr_drum_local(kDrumTop, hand, l);
 		vr_hand_local_to_world(l, wr, wu, wf, w);
+		if (md.inPalm) {   // base on the palm, top a magazine length out along the same direction
+			float b[3], bw[3];
+			vr_drum_local(kMagPalmBaseM, hand, b);
+			if (md.drum) {
+				float f[3];
+				vr_drum_local(kDrumFace, hand, f);
+				for (int k = 0; k < 3; ++k) b[k] += f[k] * kDrumPalmShiftM;
+			}
+			{   // the palm's own axes (mirrored for the left hand by vr_drum_local): l = out of the palm
+				float fi[3];
+				vr_drum_local(kDrumFace, hand, fi);
+				for (int k = 0; k < 3; ++k) b[k] += fi[k] * md.palmIndex - l[k] * md.palmIn;
+			}
+			b[1] += md.palmLift;  // hand up (y) and forward (z): not mirrored
+			b[2] += md.palmFwd;
+			vr_hand_local_to_world(b, wr, wu, wf, bw);
+			for (int k = 0; k < 3; ++k) out[k] = pos[k] + (bw[k] + w[k] * md.length) * W;
+			return;
+		}
 		for (int k = 0; k < 3; ++k) out[k] = pos[k] + w[k] * (md.length + kDrumPalmGapM) * W;
 		return;
 	}
@@ -2658,8 +2722,14 @@ static void vr_hand_mag_top(float W, const vr_mag_dims& md, int hand, const floa
 		for (int k = 0; k < 3; ++k) out[k] = pos[k] + t[k] * md.length * 0.5f * W;
 		return;
 	}
-	const float inFist = md.length * 0.3f < kMagInFistM ? md.length * 0.3f : kMagInFistM;
-	for (int k = 0; k < 3; ++k) out[k] = pos[k] + wu[k] * (md.length - inFist) * W;
+	const float inFist = md.holdAt > 0.f ? md.length * md.holdAt
+	                   : md.length * 0.3f < kMagInFistM ? md.length * 0.3f : kMagInFistM;
+	float u[3], f[3], uw[3];
+	vr_box_hold_local(md, hand, u, f);
+	vr_hand_local_to_world(u, wr, wu, wf, uw);
+	const float side = hand == 0 ? -md.side : md.side;
+	for (int k = 0; k < 3; ++k)
+		out[k] = pos[k] + (uw[k] * (md.length - inFist) + wf[k] * md.fwd + wr[k] * side) * W;
 }
 
 // ---- the wells ----------------------------------------------------------------------------------
@@ -2819,11 +2889,17 @@ static bool  s_vrLooseNoDrop[4] = { false, false, false, false }; // per gun han
 static bool  s_magGrabFromLoose[2] = { false, false };   // this slide began by grabbing a released magazine
 static bool  s_magGrabValid[2]     = { false, false };   // ...and where the hand took hold of it, in its frame
 static float s_magGrabP[2][3], s_magGrabR[2][3], s_magGrabU[2][3], s_magGrabF[2][3];
+// ...and, grabbed out of a gun, the proper hold the hand model eases onto from there (vr_hand_pose_on_mag)
+static bool     s_magSnapValid[2] = { false, false };
+static float    s_magSnapP[2][3], s_magSnapR[2][3], s_magSnapU[2][3], s_magSnapF[2][3];
+static uint64_t s_magSnapStartMs[2] = { 0, 0 };
+static const float kMagSnapSeconds = 0.15f;
 static bool  s_pinOffValid[2] = { false, false };  // controller-to-held-magazine offset when the slide engaged
 static float s_pinOff0[2][3];
 static const float kPinBreakM = 0.12f;              // the controller may wander this far from that before the grip goes
 static bool vr_hand_pose_on_mag(float W, int hand, const float cp[3], const float cr[3], const float cu[3],
-                                const float cf[3], float p[3], float r[3], float u[3], float f[3]);
+                                const float cf[3], float p[3], float r[3], float u[3], float f[3],
+                                bool raw = false);
 static const float kAutoSeatSeconds = 0.10f;       // the whole travel, when it runs home
 static const float kSlideOutSeconds = 0.12f;       // the quickest a magazine can slide the whole path out
 
@@ -2888,6 +2964,10 @@ static void vr_begin_mag_handoff(float W, int hand, const vr_well& wl, const flo
 	s_handoffT[hand] = 0.f;
 }
 
+static void vr_hand_mag_pose(float W, int hand, const vr_mag_dims& md, const float pos[3], const float wr[3],
+                             const float wu[3], const float wf[3], float top[3], float right[3],
+                             float down[3], float fwd[3]);
+
 // The magazine-in-hand pose, part way through a handoff: top (world) and axes.
 static void vr_hand_mag_pose(float W, int hand, const vr_mag_dims& md, const float pos[3], const float wr[3],
                              const float wu[3], const float wf[3], float top[3], float right[3],
@@ -2898,7 +2978,10 @@ static void vr_hand_mag_pose(float W, int hand, const vr_mag_dims& md, const flo
 	const float s  = s0 * s0 * (3.f - 2.f * s0);   // smoothstep
 	// How it sits in the hand (hand axes: right, up, forward). A box magazine points along the hand's up; a
 	// drum sits the way it was measured (kDrumTop/Right/Face above, mirrored for the left hand).
-	const float boxR[3] = { 1.f, 0.f, 0.f }, boxD[3] = { 0.f, -1.f, 0.f }, boxF[3] = { 0.f, 0.f, 1.f };
+	float boxU[3], boxF[3];
+	float boxR[3];
+	vr_box_hold_local(md, hand, boxU, boxF, boxR);
+	const float boxD[3] = { -boxU[0], -boxU[1], -boxU[2] };
 	float drumR[3], drumD[3], drumF[3], drumT[3];
 	vr_drum_local(kDrumRight, hand, drumR);
 	vr_drum_local(kDrumFace, hand, drumF);
@@ -3019,6 +3102,7 @@ static void vr_slide_engage(int hand, const vr_well& wl, const float pos[3], flo
 	s_pinOffValid[hand]   = false;
 	s_magGrabFromLoose[hand] = removing;   // a released magazine taken hold of: the hand stays where it grabbed
 	s_magGrabValid[hand]  = false;
+	s_magSnapValid[hand]  = false;
 	s_slideRemoving[hand] = removing;
 	s_slideAuto[hand]     = false;
 	s_slideT[hand]        = s_slideTMax[hand] = t;
@@ -3206,20 +3290,49 @@ static void vr_rocket_diag(const vr_well& wl, float W, int hand, const float pos
 // an analog-driven pose follows its input between the two neighbouring frames (a pop of at most half a step).
 struct vr_hand_pose_sample { int a = 0, b = -1; float mix = 0.f; };
 struct vr_hand_pose_state {
-	int      state = -1; short weapon = NONE;    // what the hand was last doing
+	int      state = -1; short weapon = NONE; int well = -1;   // what the hand was last doing
 	int      fromFrame = 0;                       // nearest frame when the pose changed
 	uint64_t blendStartMs = 0; float blendMs = 0.f;
-	uint64_t seatStartMs = 0; bool seatOn = false;
+	uint64_t seatStartMs = 0; bool seatOn = false; short seatWeapon = NONE; int seatWell = -1;
+	bool     magPalm = false;                     // the held magazine counted as palm-up last frame (hysteresis)
 	uint32_t frameNo = 0xffffffffu;               // s_vrFrameNo the cached sample is for (both eyes agree)
 	vr_hand_pose_sample cur;
 };
 static vr_hand_pose_state s_handPoseState[2];
 
-static void vr_hand_pose_seat_event(int hand)
+// A magazine just clicked home from this hand into weapon's well: the hand may flash a pose (seat) for it.
+static void vr_hand_pose_seat_event(int hand, short weapon, int well)
 {
-	if (hand < 0 || hand > 1 || !VR_GetHandPose(VR_HAND_POSE_SEAT, NONE)) return;
-	s_handPoseState[hand].seatOn = true;
-	s_handPoseState[hand].seatStartMs = machine_tick_count();
+	if (hand < 0 || hand > 1 || !VR_GetHandPose(VR_HAND_POSE_SEAT, weapon, well)) return;
+	vr_hand_pose_state& ps = s_handPoseState[hand];
+	ps.seatOn = true; ps.seatWeapon = weapon; ps.seatWell = well;
+	ps.seatStartMs = machine_tick_count();
+}
+
+// Is the magazine in this hand held PALM-UP -- its top pointing out of the palm (the measured drum hold),
+// rather than up out of the fist? Judged by where its top points in the hand's frame (hr/hu/hf = the hand
+// model's axes): on a well's path that is the path; taken out of a gun, the grip it came out with; fresh
+// from a pouch, the well's own mag_hold. A margin keeps it from flickering when the hand is in between.
+static bool vr_hand_mag_palm(int hand, float W, short mag, const float hr[3], const float hu[3],
+                             const float hf[3], bool wasPalm)
+{
+	float up[3];
+	vr_well wl;
+	if (s_slideWell[hand] >= 0 && vr_get_well(W, hand, s_slideWell[hand], wl)) {
+		up[0] = wl.ins[0]*hr[0] + wl.ins[1]*hr[1] + wl.ins[2]*hr[2];
+		up[1] = wl.ins[0]*hu[0] + wl.ins[1]*hu[1] + wl.ins[2]*hu[2];
+		up[2] = wl.ins[0]*hf[0] + wl.ins[1]*hf[1] + wl.ins[2]*hf[2];
+	} else if (s_holdValid[hand]) {
+		for (int k = 0; k < 3; ++k) up[k] = s_holdU[hand][k];
+	} else {
+		return vr_mag_dims_for_ammo(mag).palmUp;
+	}
+	float palmDir[3];
+	vr_drum_local(kDrumTop, hand, palmDir);
+	const float palm = up[0]*palmDir[0] + up[1]*palmDir[1] + up[2]*palmDir[2];
+	const float fist = up[1];                    // straight up out of the fist = the hand's up
+	const float kMargin = 0.15f;
+	return wasPalm ? (palm > fist - kMargin) : (palm > fist + kMargin);
 }
 
 static int vr_hand_sample_nearest(const vr_hand_pose_sample& s) { return (s.b >= 0 && s.mix >= 0.5f) ? s.b : s.a; }
@@ -3238,7 +3351,8 @@ static vr_hand_pose_sample vr_hand_track_sample(const vr_hand_pose& p, float u)
 	return s;
 }
 
-static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
+static vr_hand_pose_sample vr_hand_pose_for_frame(int hand, float W, const float hr[3], const float hu[3],
+                                                  const float hf[3])
 {
 	vr_hand_pose_state& ps = s_handPoseState[hand];
 	if (ps.frameNo == s_vrFrameNo) return ps.cur;   // second eye: same pose as the first
@@ -3247,8 +3361,16 @@ static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
 
 	// What is the hand doing? (Same tests as vr_hand_pose_on_gun for the support hand.)
 	const int held = VR_GetHeldWeaponHand();
-	int state = VR_HAND_POSE_IDLE; short weapon = NONE;
-	if (VR_GetHandMagazine(hand) != NONE) state = VR_HAND_POSE_MAG;
+	int state = VR_HAND_POSE_IDLE; short weapon = NONE; int well = -1;
+	const short handMag = VR_GetHandMagazine(hand);
+	if (handMag != NONE) {
+		// a magazine: posed by the gun (and well) it feeds -- a pistol magazine and a rifle one hold differently --
+		// and by whether it is held palm-up
+		ps.magPalm = vr_hand_mag_palm(hand, W, handMag, hr, hu, hf, ps.magPalm);
+		state = ps.magPalm ? VR_HAND_POSE_MAG_PALM : VR_HAND_POSE_MAG;
+		short mw = NONE; int which = 0;
+		if (vr_weapon_for_ammo(handMag, vr_gun_hand_for_loading(hand), &mw, &which)) { weapon = mw; well = which; }
+	}
 	else if (held >= 0 && held == 1 - hand && (VR_IsSupportGripActive() || VR_IsForegripCarry()) &&
 	         s_vrWeaponPose[held].valid && vr_get_offhand_weapon(current_player_index) == NONE) {
 		state = VR_HAND_POSE_STEADY; weapon = s_vrWeaponPose[held].weapon_type;
@@ -3256,15 +3378,19 @@ static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
 	           !(VR_IsForegripCarry() && hand == held)) {
 		state = VR_HAND_POSE_GRIP; weapon = s_vrWeaponPose[hand].weapon_type;
 	}
-	const vr_hand_pose* seat = VR_GetHandPose(VR_HAND_POSE_SEAT, NONE);
+	// The seat flash: only while the hand is otherwise empty -- taking a gun or a magazine ends it.
 	float seatU = 0.f;
-	if (ps.seatOn && seat) {
+	if (ps.seatOn) {
+		const vr_hand_pose* seat = VR_GetHandPose(VR_HAND_POSE_SEAT, ps.seatWeapon, ps.seatWell);
 		const float t = float(now - ps.seatStartMs);
-		if (t < seat->hold_ms) { state = VR_HAND_POSE_SEAT; weapon = NONE; seatU = seat->hold_ms > 0.f ? t / seat->hold_ms : 1.f; }
-		else ps.seatOn = false;
+		if (seat && state == VR_HAND_POSE_IDLE && t < seat->hold_ms) {
+			state = VR_HAND_POSE_SEAT; weapon = ps.seatWeapon; well = ps.seatWell;
+			seatU = seat->hold_ms > 0.f ? t / seat->hold_ms : 1.f;
+		} else ps.seatOn = false;
 	}
 
-	const vr_hand_pose* pose = VR_GetHandPose(state, weapon);
+	const vr_hand_pose* pose = VR_GetHandPose(state, weapon, well);
+	if (!pose && state == VR_HAND_POSE_MAG_PALM) pose = VR_GetHandPose(VR_HAND_POSE_MAG, weapon, well);
 	if (!pose) pose = VR_GetHandPose(VR_HAND_POSE_IDLE, NONE);
 	vr_hand_pose_sample target;               // no poses at all: frame 0, the old fist
 	if (pose) {
@@ -3275,6 +3401,9 @@ static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
 			float sy = 0.f;
 			VR_GetRawHandInput(offHand, nullptr, &sy, nullptr, nullptr, nullptr);
 			u = sy;
+		} else if (pose->drive == VR_HAND_DRIVE_SEAT) {
+			// how far the magazine has slid along its well's path (0 = still free in the hand, 1 = seated)
+			u = ((state == VR_HAND_POSE_MAG || state == VR_HAND_POSE_MAG_PALM) && s_slideWell[hand] >= 0) ? s_slideT[hand] : 0.f;
 		} else if (pose->drive != VR_HAND_DRIVE_NONE) {
 			float trig = 0.f, grip = 0.f;
 			VR_GetRawHandInput(hand, nullptr, nullptr, &trig, &grip, nullptr);
@@ -3283,14 +3412,15 @@ static vr_hand_pose_sample vr_hand_pose_for_frame(int hand)
 		target = vr_hand_track_sample(*pose, u);
 	}
 
-	if (state != ps.state || weapon != ps.weapon) {
+	if (state != ps.state || weapon != ps.weapon || well != ps.well) {
 		ps.fromFrame    = ps.state < 0 ? target.a : vr_hand_sample_nearest(ps.cur);
 		ps.blendStartMs = now;
 		ps.blendMs      = (ps.state < 0 || !pose) ? 0.f : pose->blend_ms;
-		ps.state = state; ps.weapon = weapon;
+		ps.state = state; ps.weapon = weapon; ps.well = well;
 	}
 	const float t = ps.blendMs > 0.f ? float(now - ps.blendStartMs) / ps.blendMs : 1.f;
-	if (t < 1.f && state != VR_HAND_POSE_SEAT) {
+	// A seat TRACK plays from its own first frame with no blend in; a single-frame seat pose blends like any other.
+	if (t < 1.f && !(state == VR_HAND_POSE_SEAT && pose && pose->frame_count > 1)) {
 		const float e = t * t * (3.f - 2.f * t);
 		ps.cur.a = ps.fromFrame; ps.cur.b = vr_hand_sample_nearest(target); ps.cur.mix = e;
 	} else {
@@ -3308,7 +3438,7 @@ static void vr_seat_hand_mag(int hand, const vr_well& wl, short mag)
 	vr_slide_log("SEAT hand=%d weapon=%d well=%d", hand, (int)wl.weapon, wl.which);
 	const short magRounds = VR_GetHandMagazineRounds(hand);
 	s_seatGhost[hand].on = true; s_seatGhost[hand].well = wl.which; s_seatGhost[hand].rounds = magRounds;
-	vr_hand_pose_seat_event(hand);
+	vr_hand_pose_seat_event(hand, wl.weapon, wl.which);
 	VR_SetHandMagazine(hand, NONE);
 	s_slideWell[hand] = -1;
 	s_slideAuto[hand] = false;
@@ -3622,7 +3752,7 @@ static void vr_update_magazine_seating(view_data* view)
 			// goes back to the hand.
 			{
 				float hp[3], hr[3], hu[3], hf[3];
-				if (vr_hand_pose_on_mag(W, hand, pos, wr, wu, wf, hp, hr, hu, hf)) {
+				if (vr_hand_pose_on_mag(W, hand, pos, wr, wu, wf, hp, hr, hu, hf, true)) {   // where it really took hold
 					const float o[3] = { pos[0]-hp[0], pos[1]-hp[1], pos[2]-hp[2] };
 					if (!s_pinOffValid[hand]) {
 						for (int k = 0; k < 3; ++k) s_pinOff0[hand][k] = o[k];
@@ -4703,10 +4833,34 @@ static void render_vr_weapon_select_image(view_data* view)
 static const float kPinOnSeconds  = 0.08f;
 static const float kPinOffSeconds = 0.15f;
 
+// The hand's pose in a magazine's frame (top; right, down, forward) when it holds it in a hold of md --
+// rigid, so any hand pose gives the same answer. cp/cr/cu/cf: a hand pose to work it out from.
+static void vr_mag_hold_hand_in_mag(float W, int hand, const vr_mag_dims& md, const float cp[3], const float cr[3],
+                                    const float cu[3], const float cf[3], float P[3], float R[3], float U[3], float F[3])
+{
+	const bool  hv = s_holdValid[hand];
+	const float ht = s_handoffT[hand];
+	s_holdValid[hand] = false; s_handoffT[hand] = 1.f;   // the plain hold, no handoff under way
+	float mt[3], mR[3], mD[3], mF[3];
+	vr_hand_mag_pose(W, hand, md, cp, cr, cu, cf, mt, mR, mD, mF);
+	s_holdValid[hand] = hv; s_handoffT[hand] = ht;
+	auto toMag = [&](const float v[3], float o[3]) {
+		o[0] = v[0]*mR[0] + v[1]*mR[1] + v[2]*mR[2];
+		o[1] = v[0]*mD[0] + v[1]*mD[1] + v[2]*mD[2];
+		o[2] = v[0]*mF[0] + v[1]*mF[1] + v[2]*mF[2];
+	};
+	const float d[3] = { cp[0]-mt[0], cp[1]-mt[1], cp[2]-mt[2] };
+	toMag(d, P); toMag(cr, R); toMag(cu, U); toMag(cf, F);
+}
+
 // Where the hand sits on a magazine that is on a well's path: wherever it held it when the slide began, kept
-// in the magazine's frame -- never snapped to a set spot (Daniel, 2026-10-14). cp/cr/cu/cf: the controller now.
+// in the magazine's frame (Daniel, 2026-10-14). GRABBED OUT OF A GUN (2026-12-07): the hand model then eases
+// from there onto the nearer of the magazine's proper holds -- stood up in the grip, or base in the palm --
+// over kMagSnapSeconds, so it comes out held the way a magazine from a pouch is (Daniel: "line the hand up
+// with where it's supposed to grab the mag"). raw: where the controller really took hold (the grip-lost test).
+// cp/cr/cu/cf: the controller now.
 static bool vr_hand_pose_on_mag(float W, int hand, const float cp[3], const float cr[3], const float cu[3],
-                                const float cf[3], float p[3], float r[3], float u[3], float f[3])
+                                const float cf[3], float p[3], float r[3], float u[3], float f[3], bool raw)
 {
 	if (hand < 0 || hand > 1 || s_slideWell[hand] < 0 || VR_GetHandMagazine(hand) == NONE) return false;
 	vr_well wl;
@@ -4737,11 +4891,60 @@ static bool vr_hand_pose_on_mag(float W, int hand, const float cp[3], const floa
 		const float d[3] = { cp[0]-mt[0], cp[1]-mt[1], cp[2]-mt[2] };
 		toMag(d, s_magGrabP[hand]); toMag(cr, s_magGrabR[hand]); toMag(cu, s_magGrabU[hand]); toMag(cf, s_magGrabF[hand]);
 		s_magGrabValid[hand] = true;
+		s_magSnapValid[hand] = false;
+		const vr_mag_dims& md = wl.mag;
+		if (s_magGrabFromLoose[hand] && !md.noseDown) {
+			// Which hold: a box magazine has two (grip, palm) -- the one whose "toward the top" is nearer the
+			// magazine's as the hand met it. A drum / palm-held magazine has its one.
+			vr_mag_dims use = md;
+			if (!md.palmUp) {
+				const float up[3] = { wl.ins[0]*cr[0] + wl.ins[1]*cr[1] + wl.ins[2]*cr[2],
+				                      wl.ins[0]*cu[0] + wl.ins[1]*cu[1] + wl.ins[2]*cu[2],
+				                      wl.ins[0]*cf[0] + wl.ins[1]*cf[1] + wl.ins[2]*cf[2] };
+				float gripU[3], gripF[3], palmU[3];
+				vr_box_hold_local(md, hand, gripU, gripF);
+				vr_drum_local(kDrumTop, hand, palmU);
+				const float dGrip = up[0]*gripU[0] + up[1]*gripU[1] + up[2]*gripU[2];
+				const float dPalm = up[0]*palmU[0] + up[1]*palmU[1] + up[2]*palmU[2];
+				if (dPalm > dGrip) use.palmUp = use.inPalm = true;
+			}
+			vr_mag_hold_hand_in_mag(W, hand, use, cp, cr, cu, cf,
+			                        s_magSnapP[hand], s_magSnapR[hand], s_magSnapU[hand], s_magSnapF[hand]);
+			s_magSnapValid[hand]   = true;
+			s_magSnapStartMs[hand] = machine_tick_count();
+		}
+	}
+	float lP[3], lR[3], lU[3], lF[3];
+	for (int k = 0; k < 3; ++k) {
+		lP[k] = s_magGrabP[hand][k]; lR[k] = s_magGrabR[hand][k]; lU[k] = s_magGrabU[hand][k]; lF[k] = s_magGrabF[hand][k];
+	}
+	if (!raw && s_magSnapValid[hand]) {
+		float s = float(machine_tick_count() - s_magSnapStartMs[hand]) / 1000.f / kMagSnapSeconds;
+		if (s > 1.f) s = 1.f;
+		s = s * s * (3.f - 2.f * s);
+		for (int k = 0; k < 3; ++k) {
+			lP[k] += (s_magSnapP[hand][k] - lP[k]) * s;
+			lR[k] += (s_magSnapR[hand][k] - lR[k]) * s;
+			lU[k] += (s_magSnapU[hand][k] - lU[k]) * s;
+			lF[k] += (s_magSnapF[hand][k] - lF[k]) * s;
+		}
+		// square it up again (Gram-Schmidt: forward, then right off it, then up off both)
+		auto unit = [](float v[3]) {
+			const float n = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+			if (n > 1e-5f) for (int k = 0; k < 3; ++k) v[k] /= n;
+		};
+		auto off = [](float v[3], const float a[3]) {
+			const float dd = v[0]*a[0] + v[1]*a[1] + v[2]*a[2];
+			for (int k = 0; k < 3; ++k) v[k] -= a[k] * dd;
+		};
+		unit(lF);
+		off(lR, lF); unit(lR);
+		off(lU, lF); off(lU, lR); unit(lU);
 	}
 	float d[3];
-	fromMag(s_magGrabP[hand], R, D, F, d);
+	fromMag(lP, R, D, F, d);
 	for (int k = 0; k < 3; ++k) p[k] = top[k] + d[k];
-	fromMag(s_magGrabR[hand], R, D, F, r); fromMag(s_magGrabU[hand], R, D, F, u); fromMag(s_magGrabF[hand], R, D, F, f);
+	fromMag(lR, R, D, F, r); fromMag(lU, R, D, F, u); fromMag(lF, R, D, F, f);
 	return true;
 }
 
@@ -5013,7 +5216,7 @@ static void render_vr_hand_visuals(view_data* view)
 			// ships in all three scenarios, so the rule is the same everywhere -- Marathon 1's
 			// <left_handed_weapon name="fist"> is about the stock 2D fist sprite and must NOT apply here.
 			const bool flip = (hand == 0);
-			const vr_hand_pose_sample hp = vr_hand_pose_for_frame(hand);
+			const vr_hand_pose_sample hp = vr_hand_pose_for_frame(hand, bf.W, dr, du, df);
 			vr_draw_shape_at(view, fColl, fSeq, fLow, dp, dr, du, df, flip, true, 1.0f, 1.0f, hp.a, hp.mix, hp.b);
 		}
 

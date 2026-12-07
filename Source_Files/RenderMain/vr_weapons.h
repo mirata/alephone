@@ -80,24 +80,32 @@ void VR_GetWeaponTwoHandedOffset(short weapon_type, float* pitch_deg, float* yaw
 // of finger curl) that the straight-line vertex blend between them can't be seen (tools/md3_pose_check.py
 // measures it). Frame numbers count from 0 = the first exported frame.
 //
-//   pose="idle|grip|steady|mag|seat"   which hand state (see below)
-//   weapon="pistol"                    optional: only for this weapon (grip/steady); else any weapon
-//   frame="7"                          first frame of the pose
-//   frame_count="6"                    frames in the track (default 1)
-//   drive="none|grip|trigger|stick"    what positions the hand along the track: the controller's analog
-//                                      grip / trigger value 0..1, or stick = the NON-DOMINANT thumbstick's
-//                                      forward push 0..1 (a test input: it also walks you forward)
+//   pose="idle|grip|steady|mag|mag_palm|seat"   which hand state (see below)
+//   weapon="pistol"                    optional: only for this weapon (grip/steady: the gun; mag: the gun whose
+//                                      well the held magazine feeds); else any weapon
+//   well="0|1"                         optional (mag): only for that well of the weapon (1 = the rifle's
+//                                      grenades); else either
+//   frame="7" | frame="trigger"        first frame of the pose: a number or a <vr_hand_frame> name
+//   frame_count="6" | end="open"       frames in the track (default 1), or its last frame (number or name)
+//   drive="none|grip|trigger|stick|seat"  what positions the hand along the track: the controller's analog
+//                                      grip / trigger value 0..1, stick = the NON-DOMINANT thumbstick's
+//                                      forward push 0..1 (a test input: it also walks you forward), or seat =
+//                                      (mag) how far the magazine has slid along its well's path, 0 = free
 //                                      (default none = the track's LAST frame,
 //                                      or with hold_ms on a transient pose, played first -> last)
 //   blend_ms="100"                     transition into this pose (default 100)
 //   hold_ms="250"                      (seat) how long the transient pose lasts (default 250)
 //
 // States: idle = empty hand; grip = holding a gun by its handle; steady = support hand on a gun;
-//         mag = holding a magazine; seat = just clicked a magazine in (transient, then back).
+//         mag = holding a magazine; mag_palm = holding one palm-up (its top pointing out of the palm: a
+//         mag_hold="palm"/"palm_up" magazine from a pouch, or ANY magazine pulled out of a gun palm-up) --
+//         falls back to mag; seat = just clicked a magazine in (transient, weapon/well = the gun loaded;
+//         only while the hand is otherwise empty -- grabbing anything ends it). A seat pose with
+//         frame_count 1 blends in over blend_ms and holds for hold_ms; a track plays first -> last.
 // A state with no entry falls back to idle; no idle entry = frame 0 (the old fist).
 enum { VR_HAND_POSE_IDLE, VR_HAND_POSE_GRIP, VR_HAND_POSE_STEADY, VR_HAND_POSE_MAG, VR_HAND_POSE_SEAT,
-       VR_HAND_POSE_COUNT };
-enum { VR_HAND_DRIVE_NONE, VR_HAND_DRIVE_GRIP, VR_HAND_DRIVE_TRIGGER, VR_HAND_DRIVE_STICK };
+       VR_HAND_POSE_MAG_PALM, VR_HAND_POSE_COUNT };
+enum { VR_HAND_DRIVE_NONE, VR_HAND_DRIVE_GRIP, VR_HAND_DRIVE_TRIGGER, VR_HAND_DRIVE_STICK, VR_HAND_DRIVE_SEAT };
 struct vr_hand_pose {
 	int   frame       = 0;
 	int   frame_count = 1;
@@ -105,9 +113,9 @@ struct vr_hand_pose {
 	float blend_ms    = 100.f;
 	float hold_ms     = 250.f;
 };
-// The pose for this state with this weapon (NONE = no weapon): weapon-specific entry, else the state's
-// any-weapon entry, else nullptr.
-const vr_hand_pose* VR_GetHandPose(int state, short weapon_type);
+// The pose for this state with this weapon (NONE = no weapon) and well (-1 = n/a): the weapon+well entry, else
+// the weapon's any-well entry, else the state's any-weapon entry, else nullptr.
+const vr_hand_pose* VR_GetHandPose(int state, short weapon_type, int well = -1);
 
 // ---------------------------------------------------------------------------------------------
 // PHYSICAL WEAPONS (experimental mode) -- see docs/VR_PHYSICAL_WEAPONS.md
@@ -189,8 +197,35 @@ struct vr_attach_point
 	// Magwells: how a magazine for this well sits in the hand. 0 = by shape (drums palm-up, box magazines
 	// in the grip), 1 = "grip" (stands up out of the fist), 2 = "palm_up" (lies on the palm, held by its
 	// bottom -- the measured grenade-drum hold), 3 = "nose_down" (a rocket gripped round its middle, nose out
-	// the bottom of the fist, loaded sideways off the knuckles). <vr_magwell mag_hold="grip|palm_up|nose_down">.
+	// the bottom of the fist, loaded sideways off the knuckles), 4 = "palm" (palm_up's direction, but its BASE
+	// seated in the palm -- matches the fist.md3 "mag_pistol" pose, 2026-12-06).
+	// <vr_magwell mag_hold="grip|palm_up|nose_down|palm">.
 	int   mag_hold;
+	// Stood up in the grip only: where the fist holds it, as a fraction of its length up from its base
+	// (0.5 = halfway up). 0 = the default, just its base in the fist. <vr_magwell mag_hold_at="0.5">.
+	float mag_hold_at;
+	// Stood up in the grip only: tilt about the hand's right axis, degrees; + leans its top forward, - back
+	// toward you (curved magazines, so the curve sits in the fist). <vr_magwell mag_hold_tilt="-15">.
+	float mag_hold_tilt;
+	// Stood up in the grip only: the hand turned about the magazine's long axis, degrees; + turns a RIGHT hand
+	// to the right (its fingers round the magazine's front go right); mirrored for the left hand.
+	// <vr_magwell mag_hold_yaw="10">.
+	float mag_hold_yaw;
+	// Stood up in the grip only: the magazine moved along the hand's forward, metres (+ = away from you).
+	// <vr_magwell mag_hold_fwd="0.01">.
+	float mag_hold_fwd;
+	// ...and along the hand's right, metres (+ = a right hand's right; mirrored for the left hand).
+	// <vr_magwell mag_hold_side="-0.01">.
+	float mag_hold_side;
+	// mag_hold="palm" only: the magazine moved along the hand's forward, metres (+ = toward the fingertips).
+	// <vr_magwell mag_palm_fwd="0.02">.
+	float mag_palm_fwd;
+	// ...and along the hand's up, metres (+ = up). <vr_magwell mag_palm_up="-0.01">.
+	float mag_palm_up;
+	// ...and in the palm's own directions, metres: into the palm (+ = deeper in), and toward the index
+	// finger (the way the drums are shifted). <vr_magwell mag_palm_in="0.01" mag_palm_index="0.01">.
+	float mag_palm_in;
+	float mag_palm_index;
 };
 
 // Body-relative holster anchor. Offsets are METRES FROM THE HEAD in body space

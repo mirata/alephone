@@ -11,6 +11,7 @@
 #include "OpenALManager.h"
 #include "projectiles.h"
 #include "csmisc.h"      // machine_tick_count
+#include "Logging.h"     // logWarning
 #include <set>
 #include <map>
 #include <string>
@@ -44,7 +45,21 @@ static std::map<short, float> s_spreadScales;
 static std::map<short, TwoHandedOffset> s_twoHandedOffsets;
 // <vr_hand_pose>: key = state * 256 + (weapon + 1); weapon NONE (-1) = any weapon
 static std::map<int, vr_hand_pose> s_handPoses;
-static int vr_hand_pose_key(int state, short weapon) { return state * 256 + (weapon + 1); }
+// <vr_hand_frame name= frame=>: fist.md3 frame names (mirrors the Blender timeline markers), so poses can
+// say frame="trigger" instead of a number that shifts when frames are added in Blender.
+static std::map<std::string, int> s_handFrames;
+// A frame attribute: a name from s_handFrames or a plain number. -1 = unknown name.
+static int vr_resolve_hand_frame(const std::string& s)
+{
+	if (s.empty()) return -1;
+	char* end = nullptr;
+	const long n = strtol(s.c_str(), &end, 10);
+	if (end && *end == '\0') return int(n);
+	auto it = s_handFrames.find(s);
+	return it != s_handFrames.end() ? it->second : -1;
+}
+// key: well -1 = either well
+static int vr_hand_pose_key(int state, short weapon, int well = -1) { return (state * 256 + (weapon + 1)) * 4 + (well + 1); }
 
 
 // ---------------- physical weapons (experimental) -- see docs/VR_PHYSICAL_WEAPONS.md ----------
@@ -149,10 +164,19 @@ static void read_attach_attrs(const InfoTree& child, vr_attach_point& pt)
 	child.read_attr("mag_round",  pt.mag_round);
 	child.read_attr("mag_drum",   pt.mag_drum);
 	child.read_attr("drop_on_release", pt.drop_on_release);
+	child.read_attr("mag_hold_at", pt.mag_hold_at);
+	child.read_attr("mag_hold_tilt", pt.mag_hold_tilt);
+	child.read_attr("mag_hold_yaw", pt.mag_hold_yaw);
+	child.read_attr("mag_hold_fwd", pt.mag_hold_fwd);
+	child.read_attr("mag_hold_side", pt.mag_hold_side);
+	child.read_attr("mag_palm_fwd", pt.mag_palm_fwd);
+	child.read_attr("mag_palm_up", pt.mag_palm_up);
+	child.read_attr("mag_palm_in", pt.mag_palm_in);
+	child.read_attr("mag_palm_index", pt.mag_palm_index);
 	{
 		std::string hold;
 		if (child.read_attr("mag_hold", hold))
-			pt.mag_hold = (hold == "nose_down") ? 3 : (hold == "palm_up") ? 2 : (hold == "grip") ? 1 : 0;
+			pt.mag_hold = (hold == "palm") ? 4 : (hold == "nose_down") ? 3 : (hold == "palm_up") ? 2 : (hold == "grip") ? 1 : 0;
 	}
 	pt.defined = true;
 }
@@ -308,6 +332,7 @@ void reset_mml_vr_weapons()
 	s_spreadScales.clear();
 	s_twoHandedOffsets.clear();
 	s_handPoses.clear();
+	s_handFrames.clear();
 	s_attachPoints.clear();
 	s_weaponHolsterSlot.clear();
 	s_throwParams.clear();
@@ -385,9 +410,17 @@ void parse_mml_vr_weapons(const InfoTree& root)
 		}
 	}
 
+	// Frame names first, so a pose anywhere in the same file can use them.
+	for (const InfoTree& child : root.children_named("vr_hand_frame"))
+	{
+		std::string name;
+		int frame = -1;
+		if (!child.read_attr("name", name) || name.empty() || !child.read_attr("frame", frame) || frame < 0) continue;
+		s_handFrames[name] = frame;
+	}
 	for (const InfoTree& child : root.children_named("vr_hand_pose"))
 	{
-		static const char* kStates[VR_HAND_POSE_COUNT] = { "idle", "grip", "steady", "mag", "seat" };
+		static const char* kStates[VR_HAND_POSE_COUNT] = { "idle", "grip", "steady", "mag", "seat", "mag_palm" };
 		std::string st;
 		if (!child.read_attr("pose", st)) continue;
 		int state = -1;
@@ -400,20 +433,35 @@ void parse_mml_vr_weapons(const InfoTree& root)
 			if (it == kWeaponNames.end()) continue;      // unknown weapon: ignore rather than apply to all
 			weapon = it->second;
 		}
+		int well = -1;                                   // absent: either well
+		child.read_attr("well", well);
+		if (well < -1 || well > 1) continue;
 		vr_hand_pose hp;
-		child.read_attr("frame", hp.frame);
+		// frame / end: a <vr_hand_frame> name or a number. end = the track's last frame (inclusive),
+		// an alternative to frame_count. An unknown name drops the pose (falls back) rather than guess.
+		std::string fs;
+		if (child.read_attr("frame", fs)) {
+			hp.frame = vr_resolve_hand_frame(fs);
+			if (hp.frame < 0) { logWarning("vr_hand_pose: unknown frame '%s'", fs.c_str()); continue; }
+		}
 		child.read_attr("frame_count", hp.frame_count);
+		std::string es;
+		if (child.read_attr("end", es)) {
+			const int e = vr_resolve_hand_frame(es);
+			if (e < 0) { logWarning("vr_hand_pose: unknown end frame '%s'", es.c_str()); continue; }
+			hp.frame_count = e - hp.frame + 1;
+		}
 		child.read_attr("blend_ms", hp.blend_ms);
 		child.read_attr("hold_ms", hp.hold_ms);
 		std::string drive;
 		if (child.read_attr("drive", drive))
 			hp.drive = drive == "grip" ? VR_HAND_DRIVE_GRIP : drive == "trigger" ? VR_HAND_DRIVE_TRIGGER :
-			          drive == "stick" ? VR_HAND_DRIVE_STICK : VR_HAND_DRIVE_NONE;
+			          drive == "stick" ? VR_HAND_DRIVE_STICK : drive == "seat" ? VR_HAND_DRIVE_SEAT : VR_HAND_DRIVE_NONE;
 		if (hp.frame < 0) hp.frame = 0;
 		if (hp.frame_count < 1) hp.frame_count = 1;
 		if (hp.blend_ms < 0.f) hp.blend_ms = 0.f;
 		if (hp.hold_ms < 0.f) hp.hold_ms = 0.f;
-		s_handPoses[vr_hand_pose_key(state, weapon)] = hp;
+		s_handPoses[vr_hand_pose_key(state, weapon, well)] = hp;
 	}
 
 	// ---- physical weapons: model-local attach points -------------------------------------
@@ -563,9 +611,13 @@ void VR_GetWeaponTwoHandedOffset(short weapon_type, float* pitch_deg, float* yaw
 	if (yaw_deg)   *yaw_deg   = y;
 }
 
-const vr_hand_pose* VR_GetHandPose(int state, short weapon_type)
+const vr_hand_pose* VR_GetHandPose(int state, short weapon_type, int well)
 {
 	if (weapon_type >= 0) {
+		if (well >= 0) {
+			auto it = s_handPoses.find(vr_hand_pose_key(state, weapon_type, well));
+			if (it != s_handPoses.end()) return &it->second;
+		}
 		auto it = s_handPoses.find(vr_hand_pose_key(state, weapon_type));
 		if (it != s_handPoses.end()) return &it->second;
 	}
@@ -629,6 +681,15 @@ const vr_attach_point* VR_GetAttachPoint(short weapon_type, int which)
 			ov->second.mag_drum  = it->second[which].mag_drum;
 			ov->second.drop_on_release = it->second[which].drop_on_release;
 			ov->second.mag_hold = it->second[which].mag_hold;
+			ov->second.mag_hold_at = it->second[which].mag_hold_at;
+			ov->second.mag_hold_tilt = it->second[which].mag_hold_tilt;
+			ov->second.mag_hold_yaw = it->second[which].mag_hold_yaw;
+			ov->second.mag_hold_fwd = it->second[which].mag_hold_fwd;
+			ov->second.mag_hold_side = it->second[which].mag_hold_side;
+			ov->second.mag_palm_fwd = it->second[which].mag_palm_fwd;
+			ov->second.mag_palm_up = it->second[which].mag_palm_up;
+			ov->second.mag_palm_in = it->second[which].mag_palm_in;
+			ov->second.mag_palm_index = it->second[which].mag_palm_index;
 		}
 		return &ov->second;
 	}
